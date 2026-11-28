@@ -1,7 +1,8 @@
 // FreeImg 生图 — 独立扩展（third-party/freeimg）
 // 按钮触发，不用斜杠命令：点输入框上方魔法棒菜单里的图片按钮出图。
-// 输入框有文字 → 按文字出图；没文字 → 读当前对话，让当前聊天模型
-// 提炼一句画面描述再出图。底层调 Gitee AI z-image-turbo（免费，约 100 张/天）。
+// 输入框有文字 → 按文字出图；没文字 → 先选画什么内容（你自己/你的脸/
+// 我/整个故事/最后的信息/原始最后一条消息/背景），再让当前聊天模型
+// 提炼成一句画面描述出图。底层调 Gitee AI z-image-turbo（免费，约 100 张/天）。
 import {
     event_types,
     eventSource,
@@ -17,6 +18,7 @@ import {
 import { getBase64Async, saveBase64AsFile } from '../../../utils.js';
 import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE } from '../../../constants.js';
 import { getMessageTimeStamp } from '../../../RossAscends-mods.js';
+import { callGenericPopup, POPUP_TYPE } from '../../../popup.js';
 
 const MODULE_NAME = 'freeimg'; // 设置存 extension_settings 用的键，与文件夹名无关
 
@@ -75,14 +77,62 @@ function getRecentChatText(count) {
     return lines.join('\n');
 }
 
-/** 无输入时：让当前聊天模型把最近对话提炼成一句画面描述。 */
-async function summarizeToImagePrompt() {
+/** 点按钮且输入框没文字时，先让用户选画什么内容（与内置生图同一组选项）。 */
+const CONTENT_OPTIONS = [
+    { id: 'character', label: '你自己' },
+    { id: 'face', label: '你的脸' },
+    { id: 'user', label: '我' },
+    { id: 'scenario', label: '整个故事' },
+    { id: 'last', label: '最后的信息' },
+    { id: 'rawLast', label: '原始最后一条消息' },
+    { id: 'background', label: '背景' },
+];
+
+/** 弹出内容选择，返回选中的 id；取消返回 null。 */
+async function askContentChoice() {
+    // 自定义按钮按顺序返回 2、3、4……，取消返回 null
+    const result = await callGenericPopup(
+        '给我发送一张关于以下内容的图片：',
+        POPUP_TYPE.TEXT,
+        '',
+        {
+            customButtons: CONTENT_OPTIONS.map((o) => o.label),
+            okButton: false,
+            cancelButton: '取消',
+        },
+    );
+    if (typeof result !== 'number' || result < 2) {
+        return null;
+    }
+    return CONTENT_OPTIONS[result - 2]?.id ?? null;
+}
+
+/** 最后一条非系统消息原文。 */
+function getLastMessageText() {
+    const context = getContext();
+    const chat = Array.isArray(context.chat) ? context.chat : [];
+    const last = [...chat].reverse().find((m) => m && !m.is_system && typeof m.mes === 'string' && m.mes.trim());
+    return last ? last.mes.trim() : '';
+}
+
+/** 按所选内容，让当前聊天模型把对话提炼成一句画面描述。 */
+async function refinePrompt(choice) {
     const settings = getSettings();
+    const context = getContext();
+    const charName = context.name2 || '角色';
     const chatText = getRecentChatText(settings.historyCount);
     if (!chatText) {
         throw new Error('当前对话没有可参考的消息，先聊几句或在输入框里写提示词。');
     }
-    const quietPrompt = '根据以上对话内容，用一句简短的画面描述概括当前场景（人物、动作、环境、氛围），只输出画面描述本身，不要解释、不要加引号、不要超过 200 字。';
+    const instructions = {
+        character: `根据以上对话内容和角色设定，用一句简短的画面描述概括${charName}的外貌（种族、性别、年龄、服装、体型与外貌特征），只输出画面描述本身，不要解释、不要加引号，以“全身肖像，”开头。`,
+        face: `根据以上对话内容和角色设定，用一句简短的画面描述概括${charName}的面部（五官、表情、发型、发饰、上身着装），只输出画面描述本身，不要解释、不要加引号，以“面部特写，”开头，不要描述脖子以下。`,
+        user: '根据以上对话内容，用一句简短的画面描述概括用户的外貌（种族、性别、年龄、服装、体型与外貌特征），只输出画面描述本身，不要解释、不要加引号，以“全身肖像，”开头。',
+        scenario: `根据以上对话内容，用一句简短的画面描述概括最近发生的剧情、${charName}的外貌和周围环境，只输出画面描述本身，不要解释、不要加引号。`,
+        last: '根据以上对话的最后一条消息，用一句简短的画面描述概括其中的场景、人物动作和表情，只输出画面描述本身，不要解释、不要加引号。',
+        background: `根据以上对话内容，用一句简短的画面描述概括${charName}周围的环境（地点、时间、天气、光线），只输出画面描述本身，不要解释、不要加引号，以“背景，”开头，不要提及角色。`,
+    };
+    const quietPrompt = instructions[choice] || instructions.scenario;
     const reply = await generateQuietPrompt({ quietPrompt });
     const prompt = String(reply || '').trim();
     if (!prompt) {
@@ -198,28 +248,41 @@ async function onGenerateClick() {
     }
 
     isGenerating = true;
-    const toast = toastr.info('正在出图…', 'FreeImg 生图');
+    let toast = null;
     try {
-        // 输入框有文字 → 按文字出图；没文字 → 读当前对话提炼画面
+        // 输入框有文字 → 按文字出图；没文字 → 先选画什么内容，再提炼成提示词
         const typed = String($('#send_textarea').val() || '').trim();
         let prompt;
         if (typed) {
             prompt = typed.slice(0, PROMPT_MAX_CHARS);
-        } else if (settings.summarize) {
-            try {
-                prompt = await summarizeToImagePrompt();
-            } catch (err) {
-                // 提炼走的是酒馆当前聊天模型，不是 Gitee：报错要分清，否则
-                // 用户会误以为 Gitee 令牌有问题（2026-11-28 真实案例）。
-                throw new Error('提炼画面时聊天接口报错（不是 Gitee 令牌的问题）：' + (err?.message || err));
-            }
         } else {
-            prompt = getRecentChatText(settings.historyCount).slice(0, PROMPT_MAX_CHARS);
-            if (!prompt) {
-                throw new Error('当前对话没有可参考的消息，先聊几句或在输入框里写提示词。');
+            const choice = await askContentChoice();
+            if (!choice) {
+                return; // 用户取消
+            }
+            if (choice === 'rawLast') {
+                // 原始最后一条消息：原文直接当提示词，不走模型提炼
+                prompt = getLastMessageText().slice(0, PROMPT_MAX_CHARS);
+                if (!prompt) {
+                    throw new Error('没有可用的最后一条消息。');
+                }
+            } else if (settings.summarize) {
+                try {
+                    prompt = await refinePrompt(choice);
+                } catch (err) {
+                    // 提炼走的是酒馆当前聊天模型，不是 Gitee：报错要分清，否则
+                    // 用户会误以为 Gitee 令牌有问题（2026-11-28 真实案例）。
+                    throw new Error('提炼画面时聊天接口报错（不是 Gitee 令牌的问题）：' + (err?.message || err));
+                }
+            } else {
+                prompt = getRecentChatText(settings.historyCount).slice(0, PROMPT_MAX_CHARS);
+                if (!prompt) {
+                    throw new Error('当前对话没有可参考的消息，先聊几句或在输入框里写提示词。');
+                }
             }
         }
 
+        toast = toastr.info('正在出图…', 'FreeImg 生图');
         const base64 = await generateImage(prompt);
         const characterName = context.groupId ? 'group' : (context.name2 || 'freeimg');
         const imagePath = await saveBase64AsFile(base64, characterName, `freeimg_${Date.now()}`, 'png');
@@ -228,7 +291,9 @@ async function onGenerateClick() {
         toastr.success('出图完成。', 'FreeImg 生图');
     } catch (err) {
         console.error('[freeimg] 生成失败', err);
-        toastr.clear(toast);
+        if (toast) {
+            toastr.clear(toast);
+        }
         toastr.error(String(err?.message || err || '生图失败。'), 'FreeImg 生图');
     } finally {
         isGenerating = false;
