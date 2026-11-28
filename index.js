@@ -130,13 +130,17 @@ async function refinePrompt(choice) {
     // 约束：只根据对话正文内容提炼，不要加入角色预设、人物卡设定或对话之外的信息；
     // 正文里没提到的不要写（之前没加这句，模型会把人物卡里的设定也写进关键词）。
     const onlyText = '只根据对话正文内容提炼，不要加入角色预设、人物卡设定或对话之外的信息；正文里没提到的不要写。';
+    // 转换要真的改写：去掉引号、对话和旁白语气，改成第三人称的画面描写，
+    // 只保留看得见的东西（之前只说“只按正文”，模型就把原文照搬回来，
+    // 用户 2026-11-28 反馈“转了跟没转一样”）。
+    const rewrite = '去掉引号、对话和旁白语气，改成第三人称的画面描写，只保留看得见的东西。';
     const instructions = {
-        character: `根据对话正文中对${charName}的描写，用一句简短的画面描述概括${charName}的外貌（种族、性别、年龄、服装、体型与外貌特征），只输出画面描述本身，不要解释、不要加引号，以“全身肖像，”开头。${onlyText}`,
-        face: `根据对话正文中对${charName}的描写，用一句简短的画面描述概括${charName}的面部（五官、表情、发型、发饰、上身着装），只输出画面描述本身，不要解释、不要加引号，以“面部特写，”开头，不要描述脖子以下。${onlyText}`,
-        user: `根据对话正文中对用户的描写，用一句简短的画面描述概括用户的外貌（种族、性别、年龄、服装、体型与外貌特征），只输出画面描述本身，不要解释、不要加引号，以“全身肖像，”开头。${onlyText}`,
-        scenario: `根据最近对话的正文内容，用一句简短的画面描述概括最近发生的剧情、${charName}的外貌和周围环境，只输出画面描述本身，不要解释、不要加引号。${onlyText}`,
-        last: `只根据下面这条消息的正文内容提炼画面关键词，概括其中的场景、人物动作和表情，只输出画面描述本身，不要解释、不要加引号。不要加入角色预设、人物卡设定或这条消息之外的任何信息，消息里没提到的不要写。消息：\n${getLastMessageText()}`,
-        background: `根据对话正文内容，用一句简短的画面描述概括${charName}周围的环境（地点、时间、天气、光线），只输出画面描述本身，不要解释、不要加引号，以“背景，”开头，不要提及角色。${onlyText}`,
+        character: `根据对话正文中对${charName}的描写，用一句简短的画面描述概括${charName}的外貌（种族、性别、年龄、服装、体型与外貌特征），只输出画面描述本身，不要解释、不要加引号，以“全身肖像，”开头。${onlyText}${rewrite}`,
+        face: `根据对话正文中对${charName}的描写，用一句简短的画面描述概括${charName}的面部（五官、表情、发型、发饰、上身着装），只输出画面描述本身，不要解释、不要加引号，以“面部特写，”开头，不要描述脖子以下。${onlyText}${rewrite}`,
+        user: `根据对话正文中对用户的描写，用一句简短的画面描述概括用户的外貌（种族、性别、年龄、服装、体型与外貌特征），只输出画面描述本身，不要解释、不要加引号，以“全身肖像，”开头。${onlyText}${rewrite}`,
+        scenario: `根据最近对话的正文内容，用一句简短的画面描述概括最近发生的剧情、${charName}的外貌和周围环境，只输出画面描述本身，不要解释、不要加引号。${onlyText}${rewrite}`,
+        last: `只根据下面这条消息的正文内容提炼画面关键词，概括其中的场景、人物动作和表情，只输出画面描述本身，不要解释、不要加引号。不要加入角色预设、人物卡设定或这条消息之外的任何信息，消息里没提到的不要写。${rewrite}消息：\n${getLastMessageText()}`,
+        background: `根据对话正文内容，用一句简短的画面描述概括${charName}周围的环境（地点、时间、天气、光线），只输出画面描述本身，不要解释、不要加引号，以“背景，”开头，不要提及角色。${onlyText}${rewrite}`,
     };
     const quietPrompt = instructions[choice] || instructions.scenario;
     const reply = await generateQuietPrompt({ quietPrompt });
@@ -149,7 +153,7 @@ async function refinePrompt(choice) {
 
 /** 把输入框里的一段文字直接转换成一句画面提示词（只按这段文字转）。 */
 async function refineInputText(text) {
-    const quietPrompt = `把下面这段文字转换成一句画面提示词，只按这段文字转换，不要加入角色预设、人物卡设定或这段文字之外的信息，只输出提示词本身，不要解释、不要加引号。文字：\n${text}`;
+    const quietPrompt = `把下面这段文字改写成一句画面提示词：去掉引号、对话和旁白语气，改成第三人称的画面描写，只保留看得见的东西（场景、人物、动作、表情、环境）；只按这段文字改写，不要加入角色预设、人物卡设定或这段文字之外的信息。只输出提示词本身，不要解释、不要加引号。文字：\n${text}`;
     const reply = await generateQuietPrompt({ quietPrompt });
     const prompt = String(reply || '').trim();
     if (!prompt) {
@@ -243,10 +247,17 @@ async function onConvertClick() {
                 return; // 用户取消
             }
             if (choice === 'rawLast') {
-                // 原始最后一条消息：原文就是提示词，不用转
-                prompt = getLastMessageText().slice(0, PROMPT_MAX_CHARS);
-                if (!prompt) {
+                // 转提示词时也要转：只按最后一条消息的文字改写成提示词。
+                // （出图时这个选项是原文直出，但转提示词按钮的本意就是转换，
+                // 直接显示原文等于没转——2026-11-28 用户反馈）
+                const lastText = getLastMessageText();
+                if (!lastText) {
                     throw new Error('没有可用的最后一条消息。');
+                }
+                try {
+                    prompt = await convert(() => refineInputText(lastText));
+                } catch (err) {
+                    throw new Error('转换提示词时聊天接口报错：' + (err?.message || err));
                 }
             } else {
                 const settings = getSettings();
