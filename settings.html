@@ -1,0 +1,34 @@
+<div class="freeimg-settings">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b>FreeImg 生图</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <p class="notes">免费生图（Gitee AI z-image-turbo，每天约 100 张 2K 图）。点输入框上方魔法棒菜单里的图片按钮出图：输入框有文字就按文字出图，没文字就读当前对话、让模型提炼一句画面描述再出图。</p>
+            <label for="freeimg_api_key">Gitee AI 令牌</label>
+            <input id="freeimg_api_key" class="text_pole" type="password" placeholder="在 ai.gitee.com/serverless-api 添加令牌后粘贴" />
+            <p class="notes">令牌只保存在酒馆设置里，不会发给除 Gitee AI 以外的任何地方。</p>
+            <label for="freeimg_size">尺寸</label>
+            <select id="freeimg_size" class="text_pole">
+                <option value="1024x1024">1:1 方图 1024×1024</option>
+                <option value="2048x2048">1:1 高清 2048×2048</option>
+                <option value="1536x2048">3:4 竖图 1536×2048（小红书）</option>
+                <option value="2048x1536">4:3 横图 2048×1536</option>
+                <option value="2048x1152">16:9 宽图 2048×1152</option>
+                <option value="1152x2048">9:16 竖图 1152×2048</option>
+            </select>
+            <label for="freeimg_steps">步数</label>
+            <input id="freeimg_steps" class="text_pole" type="number" min="1" max="50" step="1" />
+            <label for="freeimg_negative">负向提示词</label>
+            <input id="freeimg_negative" class="text_pole" type="text" />
+            <label class="checkbox_label" for="freeimg_summarize">
+                <input id="freeimg_summarize" type="checkbox" />
+                <span>无输入时让当前聊天模型提炼画面描述（推荐；关掉则直接拼最近消息）</span>
+            </label>
+            <label for="freeimg_history">提炼时参考的最近消息条数</label>
+            <input id="freeimg_history" class="text_pole" type="number" min="1" max="20" step="1" />
+            <div class="menu_button menu_button_icon" id="freeimg_generate_btn">生成一张图</div>
+        </div>
+    </div>
+</div>

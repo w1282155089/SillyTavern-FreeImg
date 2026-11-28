@@ -1,0 +1,275 @@
+// FreeImg 生图 — 独立扩展（third-party/freeimg）
+// 按钮触发，不用斜杠命令：点输入框上方魔法棒菜单里的图片按钮出图。
+// 输入框有文字 → 按文字出图；没文字 → 读当前对话，让当前聊天模型
+// 提炼一句画面描述再出图。底层调 Gitee AI z-image-turbo（免费，约 100 张/天）。
+import {
+    event_types,
+    eventSource,
+    generateQuietPrompt,
+    saveSettingsDebounced,
+    systemUserName,
+} from '../../../../script.js';
+import {
+    extension_settings,
+    getContext,
+    renderExtensionTemplateAsync,
+} from '../../../extensions.js';
+import { getBase64Async, saveBase64AsFile } from '../../../utils.js';
+import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE } from '../../../constants.js';
+import { getMessageTimeStamp } from '../../../RossAscends-mods.js';
+
+const MODULE_NAME = 'freeimg';
+const API_URL = 'https://ai.gitee.com/v1/images/generations';
+const MODEL = 'z-image-turbo';
+const PROMPT_MAX_CHARS = 800;
+
+const defaultSettings = {
+    apiKey: '',
+    size: '1024x1024',
+    steps: 8,
+    negativePrompt: '文字,字母,水印,签名,模糊',
+    summarize: true,
+    historyCount: 6,
+};
+
+let isGenerating = false;
+
+function getSettings() {
+    if (!extension_settings[MODULE_NAME]) {
+        extension_settings[MODULE_NAME] = {};
+    }
+    for (const [key, value] of Object.entries(defaultSettings)) {
+        if (extension_settings[MODULE_NAME][key] === undefined) {
+            extension_settings[MODULE_NAME][key] = value;
+        }
+    }
+    return extension_settings[MODULE_NAME];
+}
+
+function parseSize(size) {
+    const [width, height] = String(size || defaultSettings.size).split('x').map(Number);
+    const round8 = (n) => Math.max(512, Math.min(2048, Math.round((n || 1024) / 8) * 8));
+    return { width: round8(width), height: round8(height) };
+}
+
+/** 最近 N 条非系统消息拼成参考文本（提炼与直拼两路共用）。 */
+function getRecentChatText(count) {
+    const context = getContext();
+    const chat = Array.isArray(context.chat) ? context.chat : [];
+    const lines = chat
+        .filter((m) => m && !m.is_system && typeof m.mes === 'string' && m.mes.trim())
+        .slice(-Math.max(1, count || defaultSettings.historyCount))
+        .map((m) => `${m.is_user ? '用户' : (m.name || '角色')}：${m.mes.trim()}`);
+    return lines.join('\n');
+}
+
+/** 无输入时：让当前聊天模型把最近对话提炼成一句画面描述。 */
+async function summarizeToImagePrompt() {
+    const settings = getSettings();
+    const chatText = getRecentChatText(settings.historyCount);
+    if (!chatText) {
+        throw new Error('当前对话没有可参考的消息，先聊几句或在输入框里写提示词。');
+    }
+    const quietPrompt = '根据以上对话内容，用一句简短的画面描述概括当前场景（人物、动作、环境、氛围），只输出画面描述本身，不要解释、不要加引号、不要超过 200 字。';
+    const reply = await generateQuietPrompt({ quietPrompt });
+    const prompt = String(reply || '').trim();
+    if (!prompt) {
+        throw new Error('模型没有返回画面描述，再试一次。');
+    }
+    return prompt.slice(0, PROMPT_MAX_CHARS);
+}
+
+/** 调 Gitee AI 生图，返回 base64（不含 data: 前缀）。502 退避重试 2 次。 */
+async function generateImage(prompt) {
+    const settings = getSettings();
+    const { width, height } = parseSize(settings.size);
+    const body = {
+        model: MODEL,
+        prompt,
+        width,
+        height,
+        num_inference_steps: Number(settings.steps) || 8,
+        negative_prompt: settings.negativePrompt || '',
+    };
+
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            const response = await fetch(API_URL, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': 'Bearer ' + settings.apiKey,
+                    'X-Failover-Enabled': 'true',
+                },
+                body: JSON.stringify(body),
+            });
+            if (!response.ok) {
+                const text = await response.text().catch(() => '');
+                throw new Error(`Gitee AI 返回 ${response.status}：${text.slice(0, 200) || response.statusText}`);
+            }
+            const data = await response.json().catch(() => null);
+            const first = data?.data?.[0];
+            if (!first) {
+                throw new Error('接口未返回图片数据。');
+            }
+            if (first.b64_json) {
+                return first.b64_json;
+            }
+            if (first.url) {
+                const imgResp = await fetch(first.url);
+                if (!imgResp.ok) {
+                    throw new Error('图片下载失败：' + imgResp.status);
+                }
+                const blob = await imgResp.blob();
+                const dataUrl = await getBase64Async(blob);
+                return String(dataUrl).split(',').pop();
+            }
+            throw new Error('返回数据中既没有 b64_json 也没有 url。');
+        } catch (err) {
+            lastError = err;
+            // 502 偶发，退避重试；其它错误直接抛
+            if (String(err?.message || '').includes('502') && attempt < 2) {
+                await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+                continue;
+            }
+            throw err;
+        }
+    }
+    throw lastError || new Error('生图失败。');
+}
+
+/** 把图存进酒馆文件并作为角色消息发进对话（与内置生图扩展同款做法）。 */
+async function sendImageMessage(prompt, imagePath) {
+    const context = getContext();
+    const name = context.groupId ? systemUserName : (context.name2 || systemUserName);
+    const message = {
+        name,
+        is_user: false,
+        is_system: false,
+        send_date: getMessageTimeStamp(),
+        mes: prompt,
+        extra: {
+            media: [{
+                url: imagePath,
+                type: MEDIA_TYPE.IMAGE,
+                title: prompt,
+                source: MEDIA_SOURCE.GENERATED,
+            }],
+            media_display: MEDIA_DISPLAY.GALLERY,
+            media_index: 0,
+            inline_image: false,
+        },
+    };
+    context.chat.push(message);
+    const messageId = context.chat.length - 1;
+    await eventSource.emit(event_types.MESSAGE_RECEIVED, messageId, 'extension');
+    context.addOneMessage(message);
+    await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, messageId, 'extension');
+    await context.saveChat();
+    setTimeout(() => context.scrollOnMediaLoad?.(), 100);
+}
+
+async function onGenerateClick() {
+    if (isGenerating) {
+        return;
+    }
+    const settings = getSettings();
+    if (!settings.apiKey) {
+        toastr.warning('先在扩展设置里填 Gitee AI 令牌（FreeImg 生图设置）。', 'FreeImg 生图');
+        return;
+    }
+    const context = getContext();
+    if (!Array.isArray(context.chat)) {
+        toastr.warning('没有打开的对话，先选个角色聊几句。', 'FreeImg 生图');
+        return;
+    }
+
+    isGenerating = true;
+    const toast = toastr.info('正在出图…', 'FreeImg 生图');
+    try {
+        // 输入框有文字 → 按文字出图；没文字 → 读当前对话提炼画面
+        const typed = String($('#send_textarea').val() || '').trim();
+        let prompt;
+        if (typed) {
+            prompt = typed.slice(0, PROMPT_MAX_CHARS);
+        } else if (settings.summarize) {
+            prompt = await summarizeToImagePrompt();
+        } else {
+            prompt = getRecentChatText(settings.historyCount).slice(0, PROMPT_MAX_CHARS);
+            if (!prompt) {
+                throw new Error('当前对话没有可参考的消息，先聊几句或在输入框里写提示词。');
+            }
+        }
+
+        const base64 = await generateImage(prompt);
+        const characterName = context.groupId ? 'group' : (context.name2 || 'freeimg');
+        const imagePath = await saveBase64AsFile(base64, characterName, `freeimg_${Date.now()}`, 'png');
+        await sendImageMessage(prompt, imagePath);
+        toastr.clear(toast);
+        toastr.success('出图完成。', 'FreeImg 生图');
+    } catch (err) {
+        console.error('[freeimg] 生成失败', err);
+        toastr.clear(toast);
+        toastr.error(String(err?.message || err || '生图失败。'), 'FreeImg 生图');
+    } finally {
+        isGenerating = false;
+    }
+}
+
+function addMenuButton() {
+    const container = document.getElementById('extensionsMenu');
+    if (!container || document.getElementById('freeimg_menu_button')) {
+        return;
+    }
+    const button = document.createElement('div');
+    button.id = 'freeimg_menu_button';
+    button.classList.add('fa-solid', 'fa-image', 'extensionsMenuExtensionButton');
+    button.title = 'FreeImg 生图：按输入框文字或当前对话出图';
+    button.addEventListener('click', onGenerateClick);
+    container.appendChild(button);
+}
+
+function bindSettings() {
+    const settings = getSettings();
+    $('#freeimg_api_key').val(settings.apiKey);
+    $('#freeimg_size').val(settings.size);
+    $('#freeimg_steps').val(settings.steps);
+    $('#freeimg_negative').val(settings.negativePrompt);
+    $('#freeimg_summarize').prop('checked', !!settings.summarize);
+    $('#freeimg_history').val(settings.historyCount);
+
+    $('#freeimg_api_key').on('input', function () {
+        settings.apiKey = String($(this).val() || '').trim();
+        saveSettingsDebounced();
+    });
+    $('#freeimg_size').on('change', function () {
+        settings.size = String($(this).val());
+        saveSettingsDebounced();
+    });
+    $('#freeimg_steps').on('input', function () {
+        settings.steps = Math.max(1, Math.min(50, Number($(this).val()) || 8));
+        saveSettingsDebounced();
+    });
+    $('#freeimg_negative').on('input', function () {
+        settings.negativePrompt = String($(this).val() || '');
+        saveSettingsDebounced();
+    });
+    $('#freeimg_summarize').on('change', function () {
+        settings.summarize = !!$(this).prop('checked');
+        saveSettingsDebounced();
+    });
+    $('#freeimg_history').on('input', function () {
+        settings.historyCount = Math.max(1, Math.min(20, Number($(this).val()) || 6));
+        saveSettingsDebounced();
+    });
+    $('#freeimg_generate_btn').on('click', onGenerateClick);
+}
+
+export async function init() {
+    getSettings();
+    const settingsHtml = await renderExtensionTemplateAsync(MODULE_NAME, 'settings');
+    $('#extensions_settings').append(settingsHtml);
+    bindSettings();
+    addMenuButton();
+}
