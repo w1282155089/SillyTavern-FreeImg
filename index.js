@@ -29,6 +29,7 @@ import {
     renderExtensionTemplateAsync,
 } from '../../../extensions.js';
 import { getBase64Async, saveBase64AsFile } from '../../../utils.js';
+import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE } from '../../../constants.js';
 import {
     ARGUMENT_TYPE,
     SlashCommandNamedArgument,
