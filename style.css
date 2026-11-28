@@ -13,3 +13,12 @@
     gap: 6px;
     margin-top: 10px;
 }
+
+/* 替换内置生图开启时，隐藏内置生图的入口（魔法棒按钮、消息上的生图按钮） */
+body.freeimg_replace_sd #sd_wand_container {
+    display: none !important;
+}
+
+body.freeimg_replace_sd .sd_message_gen {
+    display: none !important;
+}

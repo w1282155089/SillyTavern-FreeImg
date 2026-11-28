@@ -6,6 +6,9 @@
 // 魔法棒菜单里还有一个「转提示词」按钮：只把内容转成提示词、不出图，
 // 转完弹出提示词，旁边有复制和生成图片两个按钮（输入框有文字转那段文字，
 // 没文字先选内容再转）。
+// 设置里有个「替换酒馆内置生图」勾选：勾上后，魔法棒里的内置生图按钮
+// 和 /sd（/imagine）命令、智能体用的 GenerateImage 工具都改走本扩展，
+// 取消勾选恢复原样。
 // 转换分两遍（参考 GitHub 上 Quick Image Gen、Leaf prose-to-prompt 的做法）：
 // 第一遍把对话蒸馏成一个静止画面瞬间，第二遍按固定槽位格式化成提示词；
 // 转换调用走 generateRaw + 专用系统提示，不带角色扮演预设，免得模型继续演而不是转。
@@ -23,7 +26,13 @@ import {
     renderExtensionTemplateAsync,
 } from '../../../extensions.js';
 import { getBase64Async, saveBase64AsFile } from '../../../utils.js';
-import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE } from '../../../constants.js';
+import {
+    ARGUMENT_TYPE,
+    SlashCommandNamedArgument,
+} from '../../../slash-commands/SlashCommandArgument.js';
+import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
+import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
+import { ToolManager } from '../../../tool-calling.js';
 import { getMessageTimeStamp } from '../../../RossAscends-mods.js';
 import { callGenericPopup, POPUP_TYPE } from '../../../popup.js';
 
@@ -154,6 +163,7 @@ const defaultSettings = {
     negativePrompt: '文字,字母,水印,签名,模糊',
     summarize: true,
     historyCount: 6,
+    replaceBuiltin: false,
 };
 
 let isGenerating = false;
@@ -473,17 +483,18 @@ function applyStylePreset(prompt) {
     return `${prompt}\n\n${preset.stylePrompt}\n\n画面主体必须严格为以下内容：${prompt}`;
 }
 
-/** 调 Gitee AI 生图，返回 base64（不含 data: 前缀）。502 退避重试 2 次。 */
-async function generateImage(prompt) {
+/** 调 Gitee AI 生图，返回 base64（不含 data: 前缀）。502 退避重试 2 次。
+ *  overrides 可单次覆盖尺寸/步数/负向词（/sd 的命名参数用）。 */
+async function generateImage(prompt, overrides = {}) {
     const settings = getSettings();
-    const { width, height } = parseSize(settings.size);
+    const { width, height } = parseSize(overrides.size || settings.size);
     const body = {
         model: MODEL,
         prompt: applyStylePreset(prompt),
         width,
         height,
-        num_inference_steps: Number(settings.steps) || 8,
-        negative_prompt: settings.negativePrompt || '',
+        num_inference_steps: Number(overrides.steps || settings.steps) || 8,
+        negative_prompt: overrides.negativePrompt ?? settings.negativePrompt ?? '',
     };
 
     let lastError = null;
@@ -564,9 +575,8 @@ async function sendImageMessage(prompt, imagePath) {
     setTimeout(() => context.scrollOnMediaLoad?.(), 100);
 }
 
-/** 用给定的提示词出图并作为角色消息发进对话。失败时抛错，由调用方提示。
- *  生图按钮与转提示词弹窗共用。 */
-async function generateAndSendImage(prompt) {
+/** 出图并存文件，返回图片路径（不发消息）。overrides 可单次覆盖尺寸/步数/负向词。 */
+async function generateImageFile(prompt, overrides = {}) {
     const settings = getSettings();
     if (!settings.apiKey) {
         throw new Error('先在扩展设置里填 Gitee AI 令牌（FreeImg 生图设置）。');
@@ -578,13 +588,48 @@ async function generateAndSendImage(prompt) {
     // 生成提示常驻不消失，直到出图完成或报错才清掉（默认几秒就没了）
     const toast = toastr.info('正在出图…', 'FreeImg 生图', { timeOut: 0, extendedTimeOut: 0 });
     try {
-        const base64 = await generateImage(prompt);
+        const base64 = await generateImage(prompt, overrides);
         const characterName = context.groupId ? 'group' : (context.name2 || 'freeimg');
-        const imagePath = await saveBase64AsFile(base64, characterName, `freeimg_${Date.now()}`, 'png');
-        await sendImageMessage(prompt, imagePath);
-        toastr.success('出图完成。', 'FreeImg 生图');
+        return await saveBase64AsFile(base64, characterName, `freeimg_${Date.now()}`, 'png');
     } finally {
         toastr.clear(toast);
+    }
+}
+
+/** 用给定的提示词出图并作为角色消息发进对话，返回图片路径。失败时抛错，由调用方提示。
+ *  生图按钮、转提示词弹窗、接管后的 /sd 命令共用。 */
+async function generateAndSendImage(prompt, overrides = {}) {
+    const imagePath = await generateImageFile(prompt, overrides);
+    await sendImageMessage(prompt, imagePath);
+    toastr.success('出图完成。', 'FreeImg 生图');
+    return imagePath;
+}
+
+/** 按内容选项算出提示词（不含出图）。生图按钮、接管后的 /sd 命令共用。 */
+async function resolveChoicePrompt(choice) {
+    const settings = getSettings();
+    if (choice === 'rawLast') {
+        // 原始最后一条消息：原文直接当提示词出图，不走模型提炼
+        // （用户 2026-11-28 15:28 明确要求保留这个行为）
+        const prompt = getLastMessageText().slice(0, PROMPT_MAX_CHARS);
+        if (!prompt) {
+            throw new Error('没有可用的最后一条消息。');
+        }
+        return prompt;
+    }
+    if (!settings.summarize) {
+        const prompt = getRecentChatText(settings.historyCount).slice(0, PROMPT_MAX_CHARS);
+        if (!prompt) {
+            throw new Error('当前对话没有可参考的消息，先聊几句或在输入框里写提示词。');
+        }
+        return prompt;
+    }
+    try {
+        return await refinePrompt(choice);
+    } catch (err) {
+        // 提炼走的是酒馆当前聊天模型，不是 Gitee：报错要分清，否则
+        // 用户会误以为 Gitee 令牌有问题（2026-11-28 真实案例）。
+        throw new Error('提炼画面时聊天接口报错（不是 Gitee 令牌的问题）：' + (err?.message || err));
     }
 }
 
@@ -615,27 +660,7 @@ async function onGenerateClick() {
             if (!choice) {
                 return; // 用户取消
             }
-            if (choice === 'rawLast') {
-                // 原始最后一条消息：原文直接当提示词出图，不走模型提炼
-                // （用户 2026-11-28 15:28 明确要求保留这个行为）
-                prompt = getLastMessageText().slice(0, PROMPT_MAX_CHARS);
-                if (!prompt) {
-                    throw new Error('没有可用的最后一条消息。');
-                }
-            } else if (settings.summarize) {
-                try {
-                    prompt = await refinePrompt(choice);
-                } catch (err) {
-                    // 提炼走的是酒馆当前聊天模型，不是 Gitee：报错要分清，否则
-                    // 用户会误以为 Gitee 令牌有问题（2026-11-28 真实案例）。
-                    throw new Error('提炼画面时聊天接口报错（不是 Gitee 令牌的问题）：' + (err?.message || err));
-                }
-            } else {
-                prompt = getRecentChatText(settings.historyCount).slice(0, PROMPT_MAX_CHARS);
-                if (!prompt) {
-                    throw new Error('当前对话没有可参考的消息，先聊几句或在输入框里写提示词。');
-                }
-            }
+            prompt = await resolveChoicePrompt(choice);
         }
         await generateAndSendImage(prompt);
     } catch (err) {
@@ -644,6 +669,195 @@ async function onGenerateClick() {
     } finally {
         isGenerating = false;
     }
+}
+
+// ---- 替换酒馆内置生图 ----
+// 内置生图的入口有四处：魔法棒按钮 #sd_wand_container、消息上的 .sd_message_gen、
+// 斜杠命令 imagine（别名 sd/img/image）、智能体工具 GenerateImage。
+// 勾选替换后：按钮用 body 上的 freeimg_replace_sd 类藏起来（CSS），命令与工具
+// 由本扩展接管；取消勾选时全部还给内置扩展。
+
+/** 内置 /sd 的模式词 → 本扩展的内容选项。 */
+const SD_MODE_MAP = {
+    you: 'character',
+    face: 'face',
+    me: 'user',
+    scene: 'scenario',
+    last: 'last',
+    raw_last: 'rawLast',
+    rawlast: 'rawLast',
+    background: 'background',
+};
+
+/** 把 /sd 的命名参数转成本扩展的单次覆盖（只认 quiet/width/height/negative/steps，其余忽略）。 */
+function buildSdOverrides(args) {
+    const settings = getSettings();
+    const overrides = {};
+    const width = Number(args?.width);
+    const height = Number(args?.height);
+    if (width > 0 || height > 0) {
+        const current = parseSize(settings.size);
+        overrides.size = `${width > 0 ? Math.round(width) : current.width}x${height > 0 ? Math.round(height) : current.height}`;
+    }
+    const steps = Number(args?.steps);
+    if (steps > 0) {
+        overrides.steps = Math.max(1, Math.min(50, steps));
+    }
+    if (args?.negative) {
+        overrides.negativePrompt = [settings.negativePrompt, String(args.negative)].filter(Boolean).join(',');
+    }
+    return overrides;
+}
+
+/** 接管后的 /sd 回调：模式词按对应内容出图；有文字按文字出图；没文字走正常流程。 */
+async function onBuiltinSdCommand(args, trigger) {
+    if (isGenerating) {
+        return '';
+    }
+    const text = String(trigger || '').trim();
+    if (!text) {
+        await onGenerateClick();
+        return '';
+    }
+    const quiet = String(args?.quiet ?? '').toLowerCase() === 'true';
+    const overrides = buildSdOverrides(args);
+    isGenerating = true;
+    try {
+        const mode = SD_MODE_MAP[text.toLowerCase()];
+        const prompt = mode ? await resolveChoicePrompt(mode) : text.slice(0, PROMPT_MAX_CHARS);
+        // 返回图片路径（与原命令一致；quiet 时不出消息，只返回路径）
+        const imagePath = quiet
+            ? await generateImageFile(prompt, overrides)
+            : await generateAndSendImage(prompt, overrides);
+        return encodeURI(imagePath);
+    } catch (err) {
+        console.error('[freeimg] 生成失败', err);
+        toastr.error(String(err?.message || err || '生图失败。'), 'FreeImg 生图');
+        return '';
+    } finally {
+        isGenerating = false;
+    }
+}
+
+let builtinSdCommand = null; // 原 imagine 命令对象（取消勾选时恢复）
+let builtinSdTool = null; // 原 GenerateImage 工具定义（取消勾选时恢复）
+let replaceApplied = false;
+
+/** 接管内置生图：藏按钮，接管 /sd 命令与 GenerateImage 工具。命令还没注册返回 false。 */
+function applyReplaceBuiltin() {
+    if (replaceApplied) {
+        return true;
+    }
+    // 按钮用 CSS 类藏（内置扩展晚加载也没关系，样式照样生效）
+    document.body.classList.add('freeimg_replace_sd');
+    const commands = SlashCommandParser?.commands;
+    if (!commands || !commands['imagine']) {
+        // 内置生图扩展还没加载完（或已被禁用），先只藏按钮，等命令出现再接管
+        console.warn('[freeimg] 内置 imagine 命令还没注册，稍后重试');
+        return false;
+    }
+    if (!builtinSdCommand) {
+        builtinSdCommand = commands['imagine'];
+    }
+    SlashCommandParser.addCommandObjectUnsafe(SlashCommand.fromProps({
+        name: 'imagine',
+        aliases: ['sd', 'img', 'image'],
+        returns: 'URL of the generated image, or an empty string if the generation failed',
+        helpString: 'Generate an image with FreeImg (Gitee AI z-image-turbo). Usage: /sd <prompt> or /sd <you|face|me|scene|last|raw_last|background>',
+        callback: onBuiltinSdCommand,
+        namedArgumentList: [
+            new SlashCommandNamedArgument('quiet', 'whether to post the generated image to chat', [ARGUMENT_TYPE.BOOLEAN], false, false, 'false'),
+            SlashCommandNamedArgument.fromProps({ name: 'width', description: 'image width', typeList: [ARGUMENT_TYPE.NUMBER], isRequired: false }),
+            SlashCommandNamedArgument.fromProps({ name: 'height', description: 'image height', typeList: [ARGUMENT_TYPE.NUMBER], isRequired: false }),
+            SlashCommandNamedArgument.fromProps({ name: 'negative', description: 'negative prompt', typeList: [ARGUMENT_TYPE.STRING], isRequired: false }),
+            SlashCommandNamedArgument.fromProps({ name: 'steps', description: 'inference steps', typeList: [ARGUMENT_TYPE.NUMBER], isRequired: false }),
+        ],
+    }));
+    // 智能体用的 GenerateImage 工具也一并接管
+    if (!builtinSdTool) {
+        builtinSdTool = ToolManager.tools.find((t) => t.name === 'GenerateImage') || null;
+    }
+    if (builtinSdTool) {
+        ToolManager.unregisterFunctionTool('GenerateImage');
+    }
+    ToolManager.registerFunctionTool({
+        name: 'GenerateImage',
+        displayName: 'Generate Image',
+        description: 'Generate an image from a given text prompt using FreeImg (Gitee AI z-image-turbo). Use when a user asks to generate an image, imagine a concept or an item, send a picture of a scene, a selfie, etc.',
+        parameters: Object.freeze({
+            $schema: 'http://json-schema.org/draft-04/schema#',
+            type: 'object',
+            properties: {
+                prompt: { type: 'string', description: 'The image prompt, or a scene/mode name (you, face, me, scene, last, raw_last, background).' },
+            },
+            required: ['prompt'],
+        }),
+        action: async (args) => {
+            if (!args?.prompt) throw new Error('Missing prompt');
+            return onBuiltinSdCommand({}, String(args.prompt));
+        },
+    });
+    replaceApplied = true;
+    return true;
+}
+
+/** 恢复内置生图：显示按钮，把 /sd 命令与工具还给内置扩展。 */
+function restoreBuiltin() {
+    // 按钮的隐藏类每次都清掉：勾选后立刻取消时，接管可能还没生效
+    // （replaceApplied 为 false），这时也要把类去掉。
+    document.body.classList.remove('freeimg_replace_sd');
+    if (!replaceApplied) {
+        return;
+    }
+    if (builtinSdCommand) {
+        SlashCommandParser.addCommandObjectUnsafe(builtinSdCommand);
+        builtinSdCommand = null;
+    }
+    ToolManager.unregisterFunctionTool('GenerateImage');
+    if (builtinSdTool) {
+        ToolManager.registerFunctionTool(builtinSdTool);
+        builtinSdTool = null;
+    }
+    replaceApplied = false;
+}
+
+/** 勾选状态变化时立即应用或恢复替换。 */
+function setReplaceBuiltin(enabled) {
+    const settings = getSettings();
+    settings.replaceBuiltin = !!enabled;
+    saveSettingsDebounced();
+    if (enabled) {
+        if (!applyReplaceBuiltin()) {
+            // 内置命令还没出现，再等两秒试一次
+            setTimeout(() => {
+                if (getSettings().replaceBuiltin) {
+                    applyReplaceBuiltin();
+                }
+            }, 2000);
+        }
+    } else {
+        restoreBuiltin();
+    }
+}
+
+/** 页面加载时若勾选了替换，等内置命令出现就接管（内置扩展可能比本扩展晚加载）。 */
+function applyReplaceBuiltinWhenReady() {
+    if (!getSettings().replaceBuiltin) {
+        return;
+    }
+    let tries = 0;
+    const timer = setInterval(() => {
+        tries++;
+        // 中途取消勾选就停下，别再接管
+        if (!getSettings().replaceBuiltin) {
+            document.body.classList.remove('freeimg_replace_sd');
+            clearInterval(timer);
+            return;
+        }
+        if (applyReplaceBuiltin() || tries >= 20) {
+            clearInterval(timer);
+        }
+    }, 500);
 }
 
 function addMenuButton() {
@@ -693,6 +907,7 @@ function bindSettings() {
     $('#freeimg_negative').val(settings.negativePrompt);
     $('#freeimg_summarize').prop('checked', !!settings.summarize);
     $('#freeimg_history').val(settings.historyCount);
+    $('#freeimg_replace_builtin').prop('checked', !!settings.replaceBuiltin);
 
     $('#freeimg_api_key').on('input', function () {
         settings.apiKey = String($(this).val() || '').trim();
@@ -730,6 +945,9 @@ function bindSettings() {
     });
     $('#freeimg_generate_btn').on('click', onGenerateClick);
     $('#freeimg_convert_btn').on('click', onConvertClick);
+    $('#freeimg_replace_builtin').on('change', function () {
+        setReplaceBuiltin(!!$(this).prop('checked'));
+    });
 }
 
 export async function init() {
@@ -738,4 +956,5 @@ export async function init() {
     $('#extensions_settings').append(settingsHtml);
     bindSettings();
     addMenuButton();
+    applyReplaceBuiltinWhenReady();
 }

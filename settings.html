@@ -52,6 +52,11 @@
             </label>
             <label for="freeimg_history">提炼时参考的最近消息条数</label>
             <input id="freeimg_history" class="text_pole" type="number" min="1" max="20" step="1" />
+            <label class="checkbox_label" for="freeimg_replace_builtin">
+                <input id="freeimg_replace_builtin" type="checkbox" />
+                <span>替换酒馆内置生图（勾选后，魔法棒里的内置生图按钮和 /sd 命令、智能体用的 GenerateImage 工具都改走这个扩展）</span>
+            </label>
+            <p class="notes">勾选后内置生图按钮会隐藏，/sd（/imagine、/img、/image）命令由本扩展接管：/sd 后面跟文字直接按文字出图，跟 you / face / me / scene / last / raw_last / background 按对应内容出图，不跟内容则走正常流程（弹内容选择）。取消勾选恢复原样；/sd 的 quiet、width、height、negative、steps 参数仍可用，其余后端参数（model、sampler 等）不适用。</p>
             <div class="menu_button menu_button_icon" id="freeimg_generate_btn">生成一张图</div>
             <div class="menu_button menu_button_icon" id="freeimg_convert_btn">只转提示词（不出图）</div>
         </div>
