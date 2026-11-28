@@ -40,9 +40,112 @@ const API_URL = 'https://ai.gitee.com/v1/images/generations';
 const MODEL = 'z-image-turbo';
 const PROMPT_MAX_CHARS = 800;
 
+// 风格预设：与 FreeImg 网站同一套（src/presets.ts），含风格描述与推荐尺寸。
+// 出图时把 stylePrompt 附加在用户提示词后（做法与原项目 Generator.tsx 一致），
+// 选预设时自动切到推荐尺寸。
+const STYLE_PRESETS = [
+    {
+        id: 'wechat-cover', name: '公众号封面', platform: '微信公众号', recommendedSize: '2048x1152',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 构图：扁平插画风格（flat vector illustration），主体视觉居中或偏左，右侧预留干净区域用于放标题文字
+- 配色：以深蓝 #1E3A5F 与米白 #F7F5F0 为主色，金色 #C9A227 点缀，低饱和渐变背景
+- 元素：简洁几何图形与图标，避免复杂纹理，突出核心概念
+- 氛围：专业、现代、高级感`,
+    },
+    {
+        id: 'wechat-knowledge-card', name: '知识卡片', platform: '微信公众号', recommendedSize: '2048x2048',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：极简手绘线条风（notion 风格，hand-drawn line art），单色墨线、轻微抖动的手绘感
+- 配色：黑白灰为主（#1A1A1A / #4A4A4A），背景纯白或纸纹理 #FAFAFA，点缀马卡龙浅蓝 #A8D4F0、浅黄 #F9E79F
+- 元素：手绘小图标、箭头、圆圈标注、简单几何图形，大量留白
+- 氛围：清爽、专业、有学习感`,
+    },
+    {
+        id: 'xhs-cover', name: '小红书封面', platform: '小红书', recommendedSize: '1536x2048',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：甜美少女风（cute），圆润可爱的造型，贴纸感
+- 配色：奶油色底 #FFFAF0，粉 #FED7E2、蜜桃 #FEEBC8、薄荷 #C6F6D5、薰衣草 #E9D8FD，点缀亮粉 #FF69B4
+- 元素：爱心、星星、闪光、小花等贴纸元素，柔和渐变背景
+- 氛围：治愈、可爱、有分享欲`,
+    },
+    {
+        id: 'xhs-quote', name: '金句卡片', platform: '小红书', recommendedSize: '1536x2048',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：极简风（minimal），单一视觉焦点，60% 以上留白
+- 配色：黑白灰 + 单一强调色（如红色 #E8655A），低饱和
+- 元素：少量几何元素点缀，无复杂背景
+- 氛围：克制、高级、有力量`,
+    },
+    {
+        id: 'xhs-cards', name: '图文卡片', platform: '小红书', recommendedSize: '1536x2048',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：活力插画风（pop），色彩鲜艳、视觉冲击力强
+- 配色：高饱和撞色（如橙 #FF7A00、电光蓝 #3A86FF、亮黄 #FFD60A），深色底或浅色底均可
+- 元素：粗描边贴纸、对话框、箭头、星星爆炸元素，俏皮可爱
+- 氛围：热闹、有趣、抓眼球`,
+    },
+    {
+        id: 'poster', name: '海报封面', platform: '通用风格', recommendedSize: '2048x1360',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：丝网印刷风（screen-print），半调网纹质感，色块分明
+- 配色：限量配色（2-4 色），如深蓝 + 橙红 + 米白，或复古三色套印
+- 元素：象征性剪影、大块面图形、戏剧化构图、中心或对称布局
+- 氛围：文艺、复古、有戏剧张力`,
+    },
+    {
+        id: 'hand-drawn', name: '手绘涂鸦', platform: '通用风格', recommendedSize: '2048x2048',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：手绘涂鸦风（hand-drawn doodle），笔触随意自然，像手账涂鸦
+- 配色：暖色系（奶油底 + 棕/橙/薄荷点缀），彩笔上色感
+- 元素：手绘箭头、圈圈、虚线、星星、涂改痕迹、便利贴感
+- 氛围：轻松、亲切、有温度`,
+    },
+    {
+        id: 'retro', name: '复古胶片', platform: '通用风格', recommendedSize: '2048x2048',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：复古胶片风（retro/vintage），颗粒感、褪色、暖调
+- 配色：焦糖棕 #C05621、复古橙 #ED8936、奶油黄 #F6AD55、暗红 #D4A09A，做旧底色
+- 元素：胶片颗粒、漏光、柔焦、老旧相框、复古版式元素
+- 氛围：怀旧、温暖、有年代故事感`,
+    },
+    {
+        id: 'cyberpunk', name: '赛博朋克', platform: '通用风格', recommendedSize: '2048x1152',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：赛博朋克（cyberpunk），未来都市夜景，霓虹灯光
+- 配色：深紫黑底 #1A1025，电光青 #00F5FF、霓虹品红 #FF00FF、荧光绿 #39FF14 点缀
+- 元素：全息投影、雨夜街道、摩天楼群、机械义体、发光线条
+- 氛围：炫酷、未来、张力十足`,
+    },
+    {
+        id: 'watercolor', name: '水彩插画', platform: '通用风格', recommendedSize: '2048x2048',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：水彩插画风（watercolor），柔和晕染、通透层次
+- 配色：大地色系（陶土 #C05621、橄榄绿、米色）+ 低饱和蓝，自然清新
+- 元素：颜料晕染边缘、留白飞白、轻微纸纹，植物/风景/生活器物均可
+- 氛围：文艺、治愈、呼吸感`,
+    },
+    {
+        id: '3d-cartoon', name: '3D 卡通', platform: '通用风格', recommendedSize: '2048x2048',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：3D 卡通渲染（3D render, Pixar 风格），圆润饱满、材质质感好
+- 配色：明亮干净的糖果色系，柔和高光与投影
+- 元素：圆角几何体、可爱的拟人化角色、柔软材质（布、硅胶感）
+- 氛围：可爱、精致、现代`,
+    },
+    {
+        id: 'chinese-style', name: '中国风国潮', platform: '通用风格', recommendedSize: '2048x2048',
+        stylePrompt: `画面表现手法（仅约束色彩与质感，不改变创作内容）：
+- 风格：国潮插画（guochao），传统元素 + 现代平面设计
+- 配色：朱红 #C8102E、鎏金 #C9A227、黛青 #2F4F6F、米白底，浓郁但不刺眼
+- 元素：祥云、山水、印章、剪纸、传统纹样，与现代几何结合
+- 氛围：大气、东方美学、高级感`,
+    },
+];
+
 const defaultSettings = {
     apiKey: '',
     size: '1024x1024',
+    stylePreset: '',
     steps: 8,
     negativePrompt: '文字,字母,水印,签名,模糊',
     summarize: true,
@@ -303,13 +406,28 @@ async function onConvertClick() {
     }
 }
 
+/** 当前选中的风格预设（没有则 null）。 */
+function getStylePreset() {
+    const settings = getSettings();
+    return STYLE_PRESETS.find((p) => p.id === settings.stylePreset) || null;
+}
+
+/** 按原项目的做法拼最终提示词：用户提示词 + 风格描述 + 再强调一遍画面主体。 */
+function applyStylePreset(prompt) {
+    const preset = getStylePreset();
+    if (!preset) {
+        return prompt;
+    }
+    return `${prompt}\n\n${preset.stylePrompt}\n\n画面主体必须严格为以下内容：${prompt}`;
+}
+
 /** 调 Gitee AI 生图，返回 base64（不含 data: 前缀）。502 退避重试 2 次。 */
 async function generateImage(prompt) {
     const settings = getSettings();
     const { width, height } = parseSize(settings.size);
     const body = {
         model: MODEL,
-        prompt,
+        prompt: applyStylePreset(prompt),
         width,
         height,
         num_inference_steps: Number(settings.steps) || 8,
@@ -518,6 +636,7 @@ function bindSettings() {
     const settings = getSettings();
     $('#freeimg_api_key').val(settings.apiKey);
     $('#freeimg_size').val(settings.size);
+    $('#freeimg_style').val(settings.stylePreset || '');
     $('#freeimg_steps').val(settings.steps);
     $('#freeimg_negative').val(settings.negativePrompt);
     $('#freeimg_summarize').prop('checked', !!settings.summarize);
@@ -529,6 +648,16 @@ function bindSettings() {
     });
     $('#freeimg_size').on('change', function () {
         settings.size = String($(this).val());
+        saveSettingsDebounced();
+    });
+    $('#freeimg_style').on('change', function () {
+        settings.stylePreset = String($(this).val() || '');
+        const preset = STYLE_PRESETS.find((p) => p.id === settings.stylePreset);
+        if (preset) {
+            // 跟原项目一样：选预设自动切到它推荐的图片尺寸
+            settings.size = preset.recommendedSize;
+            $('#freeimg_size').val(preset.recommendedSize);
+        }
         saveSettingsDebounced();
     });
     $('#freeimg_steps').on('input', function () {

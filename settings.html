@@ -15,9 +15,33 @@
                 <option value="2048x2048">1:1 高清 2048×2048</option>
                 <option value="1536x2048">3:4 竖图 1536×2048（小红书）</option>
                 <option value="2048x1536">4:3 横图 2048×1536</option>
+                <option value="2048x1360">3:2 横图 2048×1360</option>
                 <option value="2048x1152">16:9 宽图 2048×1152</option>
                 <option value="1152x2048">9:16 竖图 1152×2048</option>
             </select>
+            <label for="freeimg_style">风格预设（可选）</label>
+            <select id="freeimg_style" class="text_pole">
+                <option value="">无（不选风格）</option>
+                <optgroup label="微信公众号">
+                    <option value="wechat-cover">公众号封面</option>
+                    <option value="wechat-knowledge-card">知识卡片</option>
+                </optgroup>
+                <optgroup label="小红书">
+                    <option value="xhs-cover">小红书封面</option>
+                    <option value="xhs-quote">金句卡片</option>
+                    <option value="xhs-cards">图文卡片</option>
+                </optgroup>
+                <optgroup label="通用风格">
+                    <option value="poster">海报封面</option>
+                    <option value="hand-drawn">手绘涂鸦</option>
+                    <option value="retro">复古胶片</option>
+                    <option value="cyberpunk">赛博朋克</option>
+                    <option value="watercolor">水彩插画</option>
+                    <option value="3d-cartoon">3D 卡通</option>
+                    <option value="chinese-style">中国风国潮</option>
+                </optgroup>
+            </select>
+            <p class="notes">选了预设会自动切到它推荐的图片尺寸；出图时在提示词后附加风格描述（与 FreeImg 网站同一套预设）。</p>
             <label for="freeimg_steps">步数</label>
             <input id="freeimg_steps" class="text_pole" type="number" min="1" max="50" step="1" />
             <label for="freeimg_negative">负向提示词</label>
