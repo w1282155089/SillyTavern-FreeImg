@@ -4,7 +4,8 @@
 // 我/整个故事/最后的信息/原始最后一条消息/背景），再让当前聊天模型
 // 提炼成一句画面描述出图。底层调 Gitee AI z-image-turbo（免费，约 100 张/天）。
 // 魔法棒菜单里还有一个「转提示词」按钮：只把内容转成提示词、不出图，
-// 转完弹出提示词，可复制（输入框有文字转那段文字，没文字先选内容再转）。
+// 转完弹出提示词，旁边有复制和生成图片两个按钮（输入框有文字转那段文字，
+// 没文字先选内容再转）。
 import {
     event_types,
     eventSource,
@@ -187,14 +188,14 @@ async function copyToClipboard(text) {
     }
 }
 
-/** 弹出转好的提示词，带一个复制按钮。 */
+/** 弹出转好的提示词，带复制和生成图片两个按钮。 */
 async function showPromptPopup(prompt) {
     const result = await callGenericPopup(
         prompt,
         POPUP_TYPE.TEXT,
         '',
         {
-            customButtons: ['复制提示词'],
+            customButtons: ['复制提示词', '生成图片'],
             okButton: '关闭',
             cancelButton: false,
         },
@@ -205,6 +206,21 @@ async function showPromptPopup(prompt) {
             toastr.success('提示词已复制。', 'FreeImg 生图');
         } else {
             toastr.warning('复制失败，长按选中提示词手动复制。', 'FreeImg 生图');
+        }
+    } else if (result === 3) {
+        // 直接用这个提示词出图
+        if (isGenerating) {
+            toastr.warning('正在出图，等这张完成再点。', 'FreeImg 生图');
+            return;
+        }
+        isGenerating = true;
+        try {
+            await generateAndSendImage(prompt);
+        } catch (err) {
+            console.error('[freeimg] 生成失败', err);
+            toastr.error(String(err?.message || err || '生图失败。'), 'FreeImg 生图');
+        } finally {
+            isGenerating = false;
         }
     }
 }
@@ -378,6 +394,30 @@ async function sendImageMessage(prompt, imagePath) {
     setTimeout(() => context.scrollOnMediaLoad?.(), 100);
 }
 
+/** 用给定的提示词出图并作为角色消息发进对话。失败时抛错，由调用方提示。
+ *  生图按钮与转提示词弹窗共用。 */
+async function generateAndSendImage(prompt) {
+    const settings = getSettings();
+    if (!settings.apiKey) {
+        throw new Error('先在扩展设置里填 Gitee AI 令牌（FreeImg 生图设置）。');
+    }
+    const context = getContext();
+    if (!Array.isArray(context.chat)) {
+        throw new Error('没有打开的对话，先选个角色聊几句。');
+    }
+    // 生成提示常驻不消失，直到出图完成或报错才清掉（默认几秒就没了）
+    const toast = toastr.info('正在出图…', 'FreeImg 生图', { timeOut: 0, extendedTimeOut: 0 });
+    try {
+        const base64 = await generateImage(prompt);
+        const characterName = context.groupId ? 'group' : (context.name2 || 'freeimg');
+        const imagePath = await saveBase64AsFile(base64, characterName, `freeimg_${Date.now()}`, 'png');
+        await sendImageMessage(prompt, imagePath);
+        toastr.success('出图完成。', 'FreeImg 生图');
+    } finally {
+        toastr.clear(toast);
+    }
+}
+
 async function onGenerateClick() {
     if (isGenerating) {
         return;
@@ -394,7 +434,6 @@ async function onGenerateClick() {
     }
 
     isGenerating = true;
-    let toast = null;
     try {
         // 输入框有文字 → 按文字出图；没文字 → 先选画什么内容，再提炼成提示词
         const typed = String($('#send_textarea').val() || '').trim();
@@ -428,20 +467,9 @@ async function onGenerateClick() {
                 }
             }
         }
-
-        // 生成提示常驻不消失，直到出图完成或报错才清掉（默认几秒就没了）
-        toast = toastr.info('正在出图…', 'FreeImg 生图', { timeOut: 0, extendedTimeOut: 0 });
-        const base64 = await generateImage(prompt);
-        const characterName = context.groupId ? 'group' : (context.name2 || 'freeimg');
-        const imagePath = await saveBase64AsFile(base64, characterName, `freeimg_${Date.now()}`, 'png');
-        await sendImageMessage(prompt, imagePath);
-        toastr.clear(toast);
-        toastr.success('出图完成。', 'FreeImg 生图');
+        await generateAndSendImage(prompt);
     } catch (err) {
         console.error('[freeimg] 生成失败', err);
-        if (toast) {
-            toastr.clear(toast);
-        }
         toastr.error(String(err?.message || err || '生图失败。'), 'FreeImg 生图');
     } finally {
         isGenerating = false;
