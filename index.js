@@ -3,6 +3,8 @@
 // 输入框有文字 → 按文字出图；没文字 → 先选画什么内容（你自己/你的脸/
 // 我/整个故事/最后的信息/原始最后一条消息/背景），再让当前聊天模型
 // 提炼成一句画面描述出图。底层调 Gitee AI z-image-turbo（免费，约 100 张/天）。
+// 魔法棒菜单里还有一个「转提示词」按钮：只把内容转成提示词、不出图，
+// 转完弹出提示词，可复制（输入框有文字转那段文字，没文字先选内容再转）。
 import {
     event_types,
     eventSource,
@@ -47,6 +49,7 @@ const defaultSettings = {
 };
 
 let isGenerating = false;
+let isConverting = false;
 
 function getSettings() {
     if (!extension_settings[MODULE_NAME]) {
@@ -142,6 +145,135 @@ async function refinePrompt(choice) {
         throw new Error('模型没有返回画面描述，再试一次。');
     }
     return prompt.slice(0, PROMPT_MAX_CHARS);
+}
+
+/** 把输入框里的一段文字直接转换成一句画面提示词（只按这段文字转）。 */
+async function refineInputText(text) {
+    const quietPrompt = `把下面这段文字转换成一句画面提示词，只按这段文字转换，不要加入角色预设、人物卡设定或这段文字之外的信息，只输出提示词本身，不要解释、不要加引号。文字：\n${text}`;
+    const reply = await generateQuietPrompt({ quietPrompt });
+    const prompt = String(reply || '').trim();
+    if (!prompt) {
+        throw new Error('模型没有返回提示词，再试一次。');
+    }
+    return prompt.slice(0, PROMPT_MAX_CHARS);
+}
+
+/** 复制文本到剪贴板（clipboard API 不可用时用临时文本框兜底）。 */
+async function copyToClipboard(text) {
+    try {
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (e) {
+        // 掉到下面的兜底
+    }
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return ok;
+    } catch (e) {
+        return false;
+    }
+}
+
+/** 弹出转好的提示词，带一个复制按钮。 */
+async function showPromptPopup(prompt) {
+    const result = await callGenericPopup(
+        prompt,
+        POPUP_TYPE.TEXT,
+        '',
+        {
+            customButtons: ['复制提示词'],
+            okButton: '关闭',
+            cancelButton: false,
+        },
+    );
+    if (result === 2) {
+        const ok = await copyToClipboard(prompt);
+        if (ok) {
+            toastr.success('提示词已复制。', 'FreeImg 生图');
+        } else {
+            toastr.warning('复制失败，长按选中提示词手动复制。', 'FreeImg 生图');
+        }
+    }
+}
+
+/** 「转提示词」按钮：只把内容转成提示词、不出图，转完弹出提示词。 */
+async function onConvertClick() {
+    if (isConverting) {
+        return;
+    }
+    const typed = String($('#send_textarea').val() || '').trim();
+    const context = getContext();
+    if (!typed && !Array.isArray(context.chat)) {
+        toastr.warning('没有打开的对话，先选个角色聊几句，或在输入框里写内容。', 'FreeImg 生图');
+        return;
+    }
+    isConverting = true;
+    let toast = null;
+    // 模型转换要几秒，期间挂一个常驻提示，转换完再清掉
+    const convert = async (fn) => {
+        toast = toastr.info('正在转换提示词…', 'FreeImg 生图', { timeOut: 0, extendedTimeOut: 0 });
+        try {
+            return await fn();
+        } finally {
+            toastr.clear(toast);
+            toast = null;
+        }
+    };
+    try {
+        let prompt;
+        if (typed) {
+            // 输入框有文字 → 只按这段文字转
+            try {
+                prompt = await convert(() => refineInputText(typed));
+            } catch (err) {
+                throw new Error('转换提示词时聊天接口报错：' + (err?.message || err));
+            }
+        } else {
+            const choice = await askContentChoice();
+            if (!choice) {
+                return; // 用户取消
+            }
+            if (choice === 'rawLast') {
+                // 原始最后一条消息：原文就是提示词，不用转
+                prompt = getLastMessageText().slice(0, PROMPT_MAX_CHARS);
+                if (!prompt) {
+                    throw new Error('没有可用的最后一条消息。');
+                }
+            } else {
+                const settings = getSettings();
+                if (!settings.summarize) {
+                    prompt = getRecentChatText(settings.historyCount).slice(0, PROMPT_MAX_CHARS);
+                    if (!prompt) {
+                        throw new Error('当前对话没有可参考的消息，先聊几句或在输入框里写提示词。');
+                    }
+                } else {
+                    try {
+                        prompt = await convert(() => refinePrompt(choice));
+                    } catch (err) {
+                        throw new Error('转换提示词时聊天接口报错：' + (err?.message || err));
+                    }
+                }
+            }
+        }
+        await showPromptPopup(prompt);
+    } catch (err) {
+        console.error('[freeimg] 转换提示词失败', err);
+        if (toast) {
+            toastr.clear(toast);
+        }
+        toastr.error(String(err?.message || err || '转换失败。'), 'FreeImg 生图');
+    } finally {
+        isConverting = false;
+    }
 }
 
 /** 调 Gitee AI 生图，返回 base64（不含 data: 前缀）。502 退避重试 2 次。 */
@@ -307,24 +439,40 @@ async function onGenerateClick() {
 
 function addMenuButton() {
     const container = document.getElementById('extensionsMenu');
-    if (!container || document.getElementById('freeimg_menu_button')) {
+    if (!container) {
         return;
     }
     // 注意：图标本身的 .extensionsMenuExtensionButton 是 pointer-events: none，
     // 点击事件必须挂在外层 list-group-item 上（gallery / caption 都是这个结构），
     // 直接给图标绑 click 永远点不了（2026-11-28 踩过）。
-    const button = document.createElement('div');
-    button.id = 'freeimg_menu_button';
-    button.classList.add('list-group-item', 'flex-container', 'flexGap5');
-    const icon = document.createElement('div');
-    icon.classList.add('fa-solid', 'fa-image', 'extensionsMenuExtensionButton');
-    const text = document.createElement('span');
-    text.textContent = 'FreeImg 生图';
-    button.appendChild(icon);
-    button.appendChild(text);
-    button.title = 'FreeImg 生图：按输入框文字或当前对话出图';
-    button.addEventListener('click', onGenerateClick);
-    container.appendChild(button);
+    if (!document.getElementById('freeimg_menu_button')) {
+        const button = document.createElement('div');
+        button.id = 'freeimg_menu_button';
+        button.classList.add('list-group-item', 'flex-container', 'flexGap5');
+        const icon = document.createElement('div');
+        icon.classList.add('fa-solid', 'fa-image', 'extensionsMenuExtensionButton');
+        const text = document.createElement('span');
+        text.textContent = 'FreeImg 生图';
+        button.appendChild(icon);
+        button.appendChild(text);
+        button.title = 'FreeImg 生图：按输入框文字或当前对话出图';
+        button.addEventListener('click', onGenerateClick);
+        container.appendChild(button);
+    }
+    if (!document.getElementById('freeimg_convert_button')) {
+        const convertButton = document.createElement('div');
+        convertButton.id = 'freeimg_convert_button';
+        convertButton.classList.add('list-group-item', 'flex-container', 'flexGap5');
+        const convertIcon = document.createElement('div');
+        convertIcon.classList.add('fa-solid', 'fa-wand-magic-sparkles', 'extensionsMenuExtensionButton');
+        const convertText = document.createElement('span');
+        convertText.textContent = '转提示词';
+        convertButton.appendChild(convertIcon);
+        convertButton.appendChild(convertText);
+        convertButton.title = '把输入框文字或当前对话转成画面提示词，转完弹出，可复制，不出图';
+        convertButton.addEventListener('click', onConvertClick);
+        container.appendChild(convertButton);
+    }
 }
 
 function bindSettings() {
@@ -361,6 +509,7 @@ function bindSettings() {
         saveSettingsDebounced();
     });
     $('#freeimg_generate_btn').on('click', onGenerateClick);
+    $('#freeimg_convert_btn').on('click', onConvertClick);
 }
 
 export async function init() {
