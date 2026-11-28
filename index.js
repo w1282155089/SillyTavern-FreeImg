@@ -282,7 +282,8 @@ async function onGenerateClick() {
             }
         }
 
-        toast = toastr.info('正在出图…', 'FreeImg 生图');
+        // 生成提示常驻不消失，直到出图完成或报错才清掉（默认几秒就没了）
+        toast = toastr.info('正在出图…', 'FreeImg 生图', { timeOut: 0, extendedTimeOut: 0 });
         const base64 = await generateImage(prompt);
         const characterName = context.groupId ? 'group' : (context.name2 || 'freeimg');
         const imagePath = await saveBase64AsFile(base64, characterName, `freeimg_${Date.now()}`, 'png');
