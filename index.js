@@ -170,6 +170,7 @@ const defaultSettings = {
     replaceBuiltin: false,
     takeoverWorkbench: false,
     studioGitee: false,
+    previousSdConfig: null, // 勾选「画室走 Gitee」前用户的生图设置（取消勾选时恢复，存设置里才扛得住刷新）
 };
 
 let isGenerating = false;
@@ -1089,9 +1090,10 @@ function applyWorkbenchTakeoverWhenReady() {
 // 全程只改设置和下拉 DOM，不改酒馆代码。
 
 const STUDIO_GITEE_MODEL = 'z-image-turbo';
-let previousSdConfig = null; // 勾选前用户的生图设置（取消勾选时恢复）
 let studioGiteeApplied = false;
 let sdModelObserver = null; // 盯住 #sd_model，列表被重载时把补的选项加回去
+let sdModelObservedElement = null; // 当前被盯着的 #sd_model（面板重渲染会换一个元素）
+let studioGiteeDomTimer = null; // 画室走 Gitee 开启时，定期把生图面板的显示值与模型选项补齐
 
 /** 找 Gitee 连接：优先端点是 ai.gitee.com 的聊天补全连接，找不到再按名字 freeimg 找。 */
 function findGiteeConnectionProfile() {
@@ -1130,11 +1132,14 @@ function ensureSdModelOption(model) {
 
 /** 盯住 #sd_model：内置扩展重载模型列表时会清空下拉，补的选项丢了就加回去。 */
 function startSdModelObserver() {
-    stopSdModelObserver();
     const select = document.querySelector('#sd_model');
     if (!select || typeof MutationObserver === 'undefined') {
         return;
     }
+    if (sdModelObserver && sdModelObservedElement === select) {
+        return; // 已在盯着当前这个下拉
+    }
+    stopSdModelObserver();
     sdModelObserver = new MutationObserver(() => {
         if (!getSettings().studioGitee) {
             return;
@@ -1146,6 +1151,7 @@ function startSdModelObserver() {
         ensureSdModelOption(sd.model);
     });
     sdModelObserver.observe(select, { childList: true });
+    sdModelObservedElement = select;
 }
 
 function stopSdModelObserver() {
@@ -1153,23 +1159,73 @@ function stopSdModelObserver() {
         sdModelObserver.disconnect();
         sdModelObserver = null;
     }
+    sdModelObservedElement = null;
 }
 
 /**
- * 把内置生图设置改成走 Gitee。返回 'ok' / 'no-sd'（内置生图未加载）/
- * 'no-profile'（没找到 Gitee 连接）。不弹提示，由调用方决定。
+ * 把生图面板的显示值与模型选项补齐。面板还没渲染出来时返回 false，
+ * 由定时器稍后再试；只改显示值，不改生图设置本身。
+ */
+function applyStudioGiteeDom() {
+    const select = document.querySelector('#sd_model');
+    if (!select) {
+        return false;
+    }
+    const sd = extension_settings.sd;
+    if (!sd) {
+        return false;
+    }
+    const sourceSelect = document.querySelector('#sd_source');
+    if (sourceSelect) {
+        sourceSelect.value = 'openai';
+    }
+    const profileSelect = document.querySelector('#sd_connection_profile');
+    if (profileSelect && sd.connection_profile) {
+        profileSelect.value = sd.connection_profile;
+    }
+    ensureSdModelOption(STUDIO_GITEE_MODEL);
+    startSdModelObserver();
+    return true;
+}
+
+/** 画室走 Gitee 开启时，定期补齐生图面板（面板可能还没渲染，列表也可能被重建）。 */
+function startStudioGiteeDomTimer() {
+    stopStudioGiteeDomTimer();
+    studioGiteeDomTimer = setInterval(() => {
+        if (!getSettings().studioGitee) {
+            stopStudioGiteeDomTimer();
+            return;
+        }
+        applyStudioGiteeDom();
+    }, 1000);
+}
+
+function stopStudioGiteeDomTimer() {
+    if (studioGiteeDomTimer) {
+        clearInterval(studioGiteeDomTimer);
+        studioGiteeDomTimer = null;
+    }
+}
+
+/**
+ * 把内置生图设置改成走 Gitee。返回 'ok'（设置与面板都已改好）、
+ * 'ok-dom-pending'（设置已改好，面板还没渲染出来，定时器会稍后补齐）、
+ * 'no-sd'（内置生图未加载）/ 'no-profile'（没找到 Gitee 连接）。
+ * 设置本身不依赖面板是否渲染：生图生成读的是 extension_settings.sd，
+ * 面板只是显示值，所以先改设置、面板稍后补。
  */
 function applyStudioGitee() {
     const sd = extension_settings.sd;
-    if (!sd || !document.querySelector('#sd_model')) {
+    if (!sd) {
         return 'no-sd';
     }
     const profile = findGiteeConnectionProfile();
     if (!profile) {
         return 'no-profile';
     }
-    if (!previousSdConfig) {
-        previousSdConfig = {
+    const settings = getSettings();
+    if (!settings.previousSdConfig) {
+        settings.previousSdConfig = {
             source: sd.source,
             connection_profile: sd.connection_profile,
             model: sd.model,
@@ -1179,26 +1235,22 @@ function applyStudioGitee() {
     sd.connection_profile = String(profile.name);
     sd.model = STUDIO_GITEE_MODEL;
     saveSettingsDebounced();
-    // 生图设置面板里的下拉只是显示值，生成读的是 extension_settings.sd；
-    // 只改显示值、不触发 change 事件（触发会让内置扩展清空 model 再重载列表）。
-    const sourceSelect = document.querySelector('#sd_source');
-    if (sourceSelect) {
-        sourceSelect.value = 'openai';
-    }
-    const profileSelect = document.querySelector('#sd_connection_profile');
-    if (profileSelect) {
-        profileSelect.value = String(profile.name);
-    }
-    ensureSdModelOption(STUDIO_GITEE_MODEL);
-    startSdModelObserver();
     studioGiteeApplied = true;
-    return 'ok';
+    // 面板里的下拉只是显示值，生成读的是 extension_settings.sd；
+    // 只改显示值、不触发 change 事件（触发会让内置扩展清空 model 再重载列表）。
+    // 面板可能还没渲染（生图设置区收起时），这时先返回，定时器会等它出现再补。
+    const domApplied = applyStudioGiteeDom();
+    startStudioGiteeDomTimer();
+    return domApplied ? 'ok' : 'ok-dom-pending';
 }
 
 /** 恢复勾选前的生图设置。 */
 function restoreStudioGitee() {
     stopSdModelObserver();
+    stopStudioGiteeDomTimer();
     const sd = extension_settings.sd;
+    const settings = getSettings();
+    const previousSdConfig = settings.previousSdConfig;
     if (sd && previousSdConfig) {
         sd.source = previousSdConfig.source;
         sd.connection_profile = previousSdConfig.connection_profile;
@@ -1229,7 +1281,8 @@ function restoreStudioGitee() {
             giteeOption.remove();
         }
     }
-    previousSdConfig = null;
+    settings.previousSdConfig = null;
+    saveSettingsDebounced();
     studioGiteeApplied = false;
 }
 
@@ -1251,7 +1304,7 @@ function setStudioGitee(enabled) {
         return;
     }
     const status = applyStudioGitee();
-    if (status === 'ok') {
+    if (status === 'ok' || status === 'ok-dom-pending') {
         return;
     }
     if (status === 'no-profile') {
@@ -1284,7 +1337,8 @@ function applyStudioGiteeWhenReady() {
             clearInterval(timer);
             return;
         }
-        if (applyStudioGitee() === 'ok') {
+        const status = applyStudioGitee();
+        if (status === 'ok' || status === 'ok-dom-pending') {
             clearInterval(timer);
         }
     }, 500);
