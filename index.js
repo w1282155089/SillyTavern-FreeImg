@@ -19,6 +19,10 @@ import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE } from '../../../constants.js';
 import { getMessageTimeStamp } from '../../../RossAscends-mods.js';
 
 const MODULE_NAME = 'freeimg';
+// 模板路径：扩展装在 third-party 下，renderExtensionTemplateAsync 只拼
+// scripts/extensions/<名>/，必须带上 third-party/ 前缀，否则 404 导致
+// “Error rendering template”。（之前写 'freeimg' 掉进过这个坑）
+const TEMPLATE_NAME = 'third-party/freeimg';
 const API_URL = 'https://ai.gitee.com/v1/images/generations';
 const MODEL = 'z-image-turbo';
 const PROMPT_MAX_CHARS = 800;
@@ -268,7 +272,7 @@ function bindSettings() {
 
 export async function init() {
     getSettings();
-    const settingsHtml = await renderExtensionTemplateAsync(MODULE_NAME, 'settings');
+    const settingsHtml = await renderExtensionTemplateAsync(TEMPLATE_NAME, 'settings');
     $('#extensions_settings').append(settingsHtml);
     bindSettings();
     addMenuButton();
