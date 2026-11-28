@@ -1155,8 +1155,6 @@ function bindSettings() {
         settings.historyCount = Math.max(1, Math.min(20, Number($(this).val()) || 6));
         saveSettingsDebounced();
     });
-    $('#freeimg_generate_btn').on('click', onGenerateClick);
-    $('#freeimg_convert_btn').on('click', onConvertClick);
     $('#freeimg_replace_builtin').on('change', function () {
         setReplaceBuiltin(!!$(this).prop('checked'));
     });
