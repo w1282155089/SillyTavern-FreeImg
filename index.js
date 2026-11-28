@@ -6,10 +6,14 @@
 // 魔法棒菜单里还有一个「转提示词」按钮：只把内容转成提示词、不出图，
 // 转完弹出提示词，旁边有复制和生成图片两个按钮（输入框有文字转那段文字，
 // 没文字先选内容再转）。
+// 转换分两遍（参考 GitHub 上 Quick Image Gen、Leaf prose-to-prompt 的做法）：
+// 第一遍把对话蒸馏成一个静止画面瞬间，第二遍按固定槽位格式化成提示词；
+// 转换调用走 generateRaw + 专用系统提示，不带角色扮演预设，免得模型继续演而不是转。
 import {
     event_types,
     eventSource,
     generateQuietPrompt,
+    generateRaw,
     saveSettingsDebounced,
     systemUserName,
 } from '../../../../script.js';
@@ -222,8 +226,34 @@ function getLastMessageText() {
     return last ? last.mes.trim() : '';
 }
 
-/** 按所选内容，让当前聊天模型把对话提炼成一句画面描述。只提炼正文内容，不加预设。 */
-async function refinePrompt(choice) {
+/** 转换专用的系统提示：只当提示词工程师，不扮演角色、不续写剧情。 */
+const CONVERT_SYSTEM_PROMPT = '你是一个生图提示词工程师，只负责把对话内容转换成生图提示词。你不扮演任何角色，不续写剧情，不和用户聊天。你的输出只有提示词本身。';
+
+/** 转换专用的干净调用：不带角色扮演预设，只给系统提示 + 本次任务
+ *  （参考 better-st-image：generateQuietPrompt 会把整套角色扮演预设都带上，
+ *  模型容易继续演而不是转换；generateRaw 则只发本次任务）。
+ *  generateRaw 不可用时退回 quiet prompt。 */
+async function convertCall(taskPrompt) {
+    try {
+        const reply = await generateRaw({ prompt: taskPrompt, systemPrompt: CONVERT_SYSTEM_PROMPT });
+        const text = String(reply || '').trim();
+        if (text) {
+            return text;
+        }
+    } catch (err) {
+        console.warn('[freeimg] generateRaw 不可用，改用 quiet prompt', err);
+    }
+    const reply = await generateQuietPrompt({ quietPrompt: taskPrompt });
+    const text = String(reply || '').trim();
+    if (!text) {
+        throw new Error('模型没有返回内容，再试一次。');
+    }
+    return text;
+}
+
+/** 第一遍：把对话蒸馏成一个静止的画面瞬间（只写看得见的东西，不引用对话）。
+ *  参考 Quick Image Gen 的两遍做法：单遍转换容易照搬原文或只盯着一句对话。 */
+async function distilMoment(choice) {
     const settings = getSettings();
     const context = getContext();
     const charName = context.name2 || '角色';
@@ -231,39 +261,61 @@ async function refinePrompt(choice) {
     if (!chatText) {
         throw new Error('当前对话没有可参考的消息，先聊几句或在输入框里写提示词。');
     }
-    // 约束：只根据对话正文内容提炼，不要加入角色预设、人物卡设定或对话之外的信息；
-    // 正文里没提到的不要写（之前没加这句，模型会把人物卡里的设定也写进关键词）。
-    const onlyText = '只根据对话正文内容提炼，不要加入角色预设、人物卡设定或对话之外的信息；正文里没提到的不要写。';
-    // 转换要真的改写：去掉引号、对话和旁白语气，改成第三人称的画面描写，
-    // 只保留看得见的东西（之前只说“只按正文”，模型就把原文照搬回来，
-    // 用户 2026-11-28 反馈“转了跟没转一样”）。
-    const rewrite = '去掉引号、对话和旁白语气，改成第三人称的画面描写，只保留看得见的东西。';
-    const instructions = {
-        character: `根据对话正文中对${charName}的描写，用一句简短的画面描述概括${charName}的外貌（种族、性别、年龄、服装、体型与外貌特征），只输出画面描述本身，不要解释、不要加引号，以“全身肖像，”开头。${onlyText}${rewrite}`,
-        face: `根据对话正文中对${charName}的描写，用一句简短的画面描述概括${charName}的面部（五官、表情、发型、发饰、上身着装），只输出画面描述本身，不要解释、不要加引号，以“面部特写，”开头，不要描述脖子以下。${onlyText}${rewrite}`,
-        user: `根据对话正文中对用户的描写，用一句简短的画面描述概括用户的外貌（种族、性别、年龄、服装、体型与外貌特征），只输出画面描述本身，不要解释、不要加引号，以“全身肖像，”开头。${onlyText}${rewrite}`,
-        scenario: `根据最近对话的正文内容，用一句简短的画面描述概括最近发生的剧情、${charName}的外貌和周围环境，只输出画面描述本身，不要解释、不要加引号。${onlyText}${rewrite}`,
-        last: `只根据下面这条消息的正文内容提炼画面关键词，概括其中的场景、人物动作和表情，只输出画面描述本身，不要解释、不要加引号。不要加入角色预设、人物卡设定或这条消息之外的任何信息，消息里没提到的不要写。${rewrite}消息：\n${getLastMessageText()}`,
-        background: `根据对话正文内容，用一句简短的画面描述概括${charName}周围的环境（地点、时间、天气、光线），只输出画面描述本身，不要解释、不要加引号，以“背景，”开头，不要提及角色。${onlyText}${rewrite}`,
+    // 只根据正文提炼，不加角色预设；只写画面里看得见的东西
+    // （不写对话、想法、声音、气味、背景故事）。
+    const onlyVisible = '只写画面里看得见的东西，不写对话、想法、声音、气味、背景故事；只根据下面的正文，不加入角色预设、人物卡设定或正文之外的信息。';
+    const tasks = {
+        character: `根据下面对话中对${charName}的描写，用 2-3 句简短的话描述${charName}的外貌（发色发型、眼睛、体型特征、服装与配饰）。${onlyVisible}\n对话：\n${chatText}`,
+        face: `根据下面对话中对${charName}的描写，用 2-3 句简短的话描述${charName}的面部（五官、表情、发型、发饰、上身着装）。${onlyVisible}\n对话：\n${chatText}`,
+        user: `根据下面对话中对用户的描写，用 2-3 句简短的话描述用户的外貌（发色发型、眼睛、体型特征、服装与配饰）。${onlyVisible}\n对话：\n${chatText}`,
+        scenario: `把下面对话的剧情浓缩成一个静止的画面瞬间：谁在画面里、在做什么、在哪里。用 2-3 句简短的话写。${onlyVisible}\n对话：\n${chatText}`,
+        last: `只根据下面这条消息，把它浓缩成一个静止的画面瞬间：谁在画面里、在做什么、在哪里。用 2-3 句简短的话写。${onlyVisible}\n消息：\n${getLastMessageText()}`,
+        background: `根据下面对话，用 2-3 句简短的话描述${charName}周围的环境（地点、时间、天气、光线）。只写环境，不写人物。${onlyVisible}\n对话：\n${chatText}`,
     };
-    const quietPrompt = instructions[choice] || instructions.scenario;
-    const reply = await generateQuietPrompt({ quietPrompt });
-    const prompt = String(reply || '').trim();
-    if (!prompt) {
-        throw new Error('模型没有返回画面描述，再试一次。');
-    }
+    return convertCall(tasks[choice] || tasks.scenario);
+}
+
+/** 第二遍的固定槽位：迫使模型重新编码，没法照搬原文。 */
+const PROMPT_SLOTS = {
+    character: '人数（如 1名少女），外貌（发色发型、眼睛、体型特征），服装与配饰，表情与姿态，全身肖像',
+    face: '人数（如 1名少女），面部（五官、表情、发型、发饰），上身着装，面部特写',
+    user: '人数（如 1人），外貌（发色发型、眼睛、体型特征），服装与配饰，表情与姿态，全身肖像',
+    scenario: '人数，人物动作与关系，人物外貌与服装，场景，环境与光线',
+    last: '人数，人物动作与表情，场景，环境',
+    background: '环境（地点、时间、天气、光线），背景，无人物',
+    free: '画面主体，动作与表情，场景与环境',
+};
+
+/** 第二遍：把第一遍的画面瞬间按固定槽位格式化成提示词（只输出提示词）。 */
+async function formatPrompt(moment, choice) {
+    const task = `把下面的画面描述改写成生图提示词：只用逗号分隔的短语，按这个顺序写：${PROMPT_SLOTS[choice] || PROMPT_SLOTS.scenario}，最后加 best quality, masterpiece。只输出提示词本身，不要解释、不要加引号、不要有任何其他文字。画面描述：\n${moment}`;
+    const prompt = await convertCall(task);
     return prompt.slice(0, PROMPT_MAX_CHARS);
 }
 
-/** 把输入框里的一段文字直接转换成一句画面提示词（只按这段文字转）。 */
-async function refineInputText(text) {
-    const quietPrompt = `把下面这段文字改写成一句画面提示词：去掉引号、对话和旁白语气，改成第三人称的画面描写，只保留看得见的东西（场景、人物、动作、表情、环境）；只按这段文字改写，不要加入角色预设、人物卡设定或这段文字之外的信息。只输出提示词本身，不要解释、不要加引号。文字：\n${text}`;
-    const reply = await generateQuietPrompt({ quietPrompt });
-    const prompt = String(reply || '').trim();
-    if (!prompt) {
-        throw new Error('模型没有返回提示词，再试一次。');
+/** 按所选内容，让当前聊天模型把对话提炼成画面提示词。
+ *  分两遍（参考 Quick Image Gen 与 Leaf 的做法）：第一遍蒸馏成画面瞬间，
+ *  第二遍按固定槽位格式化。只提炼正文内容，不加预设。 */
+async function refinePrompt(choice) {
+    const moment = await distilMoment(choice);
+    try {
+        return await formatPrompt(moment, choice);
+    } catch (err) {
+        // 第二遍失败就用第一遍的结果兜底（仍是可用的画面描述）
+        console.warn('[freeimg] 格式化提示词失败，用第一遍结果', err);
+        return moment.slice(0, PROMPT_MAX_CHARS);
     }
-    return prompt.slice(0, PROMPT_MAX_CHARS);
+}
+
+/** 把输入框里的一段文字转换成画面提示词（两遍：先蒸馏成画面瞬间，再按槽位格式化）。 */
+async function refineInputText(text) {
+    const moment = await convertCall(`把下面这段文字浓缩成一个静止的画面瞬间：谁在画面里、在做什么、在哪里。用 2-3 句简短的话写。只写画面里看得见的东西，不写对话、想法、声音、气味、背景故事；只按这段文字，不加入角色预设或这段文字之外的信息。文字：\n${text}`);
+    try {
+        return await formatPrompt(moment, 'free');
+    } catch (err) {
+        console.warn('[freeimg] 格式化提示词失败，用第一遍结果', err);
+        return moment.slice(0, PROMPT_MAX_CHARS);
+    }
 }
 
 /** 复制文本到剪贴板（clipboard API 不可用时用临时文本框兜底）。 */

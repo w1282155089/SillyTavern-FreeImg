@@ -26,7 +26,11 @@
 - `index.js`：按钮、设置、出图全流程。底层直接调
   `https://ai.gitee.com/v1/images/generations`（z-image-turbo，每天约 100 张免费），
   与 FreeImg 网站同一接口。令牌只存酒馆 `extension_settings`，只发给 Gitee AI。
-- 提炼画面用 `generateQuietPrompt`（走当前聊天模型）；图片经
+- 提炼画面分两遍（参考 GitHub 上 Quick Image Gen、Leaf prose-to-prompt、
+  Conso Illustrator 的做法）：第一遍把对话蒸馏成一个静止画面瞬间，
+  第二遍按固定槽位（人数、镜头、人物、场景、环境、画质收尾）格式化成
+  提示词；转换调用走 `generateRaw` + 专用系统提示，不带角色扮演预设
+  （`generateRaw` 不可用时退回 `generateQuietPrompt`）。图片经
   `saveBase64AsFile` 存进酒馆文件，再以 `extra.media` 消息发出。
 - 不用斜杠命令（用户要求）；也不改内置生图扩展，luker 更新不丢。
 
