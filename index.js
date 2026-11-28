@@ -9,9 +9,9 @@
 // 设置里有个「替换酒馆内置生图」勾选：勾上后，魔法棒里的内置生图按钮
 // 和 /sd（/imagine）命令、智能体用的 GenerateImage 工具都改走本扩展，
 // 取消勾选恢复原样。
-// 还有个「接管工作台画室」勾选（需 Luker 2.9.0+）：勾上后，工作台画室
-// 的手动出图也改走本扩展（走平台出图注册表）；AI 自动插画那条路不走
-// 注册表，仍用内置后端。
+// 还有个「接管出图注册表」勾选（需 Luker 2.9.0+）：勾上后，平台出图注册表
+// 改走本扩展；工作台画室出图不走注册表（优先用内置插画服务），仍用内置
+// 后端，要走 Gitee 得在生图设置里把 Source 配成 OpenAI 并连 Gitee。
 // 转换分两遍（参考 GitHub 上 Quick Image Gen、Leaf prose-to-prompt 的做法）：
 // 第一遍把对话蒸馏成一个静止画面瞬间，第二遍按固定槽位格式化成提示词；
 // 转换调用走 generateRaw + 专用系统提示，不带角色扮演预设，免得模型继续演而不是转。
@@ -868,14 +868,13 @@ function applyReplaceBuiltinWhenReady() {
     }, 500);
 }
 
-// ---- 接管工作台画室（Luker 2.9.0+） ----
-// 工作台画室出图走平台出图注册表（imageGeneration）：内置生图扩展把自己的
-// 后端注册进去，画室调 imageGeneration.generate()。本扩展勾选后也注册一个
-// FreeImg 后端，画室就改走 Gitee。2.8.0 没有这个注册表，动态导入失败就当
-// 不支持，扩展其余功能照常用。
-// 注意：工作台里 AI 自动插画那条路不走注册表（直接调内置后端的内部函数），
-// 扩展换不掉；那条路要走 Gitee，只能手动把内置生图设置里的 Source 配成
-// OpenAI 并连 Gitee。
+// ---- 接管出图注册表（Luker 2.9.0+） ----
+// 平台出图注册表（imageGeneration）是 2.9.0 新增的出图后端注册表：内置生图
+// 扩展把自己的后端注册进去。本扩展勾选后也注册一个 FreeImg 后端。
+// 注意：工作台画室出图优先用内置插画服务（app.imageService），不走注册表，
+// 所以这个勾选改不了画室实际出图；画室要走 Gitee，得在生图设置里把
+// Source 配成 OpenAI 并连 Gitee（不用改酒馆代码，改设置就行）。
+// 2.8.0 没有这个注册表，动态导入失败就当不支持，扩展其余功能照常用。
 
 let imageGenerationRegistry = null; // 出图注册表模块（2.9.0+ 才有）
 let registryUnavailable = false; // 当前版本没有出图注册表
@@ -1178,7 +1177,7 @@ export async function init() {
     getImageGenerationRegistry().then((registry) => {
         if (!registry) {
             $('#freeimg_takeover_workbench').prop('disabled', true);
-            $('#freeimg_workbench_note').text('当前 Luker 版本没有出图注册表（需 2.9.0+），工作台接管不可用。');
+            $('#freeimg_workbench_note').text('当前 Luker 版本没有出图注册表（需 2.9.0+），注册表接管不可用。');
         }
     });
 }
