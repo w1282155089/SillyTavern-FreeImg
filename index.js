@@ -133,9 +133,6 @@ async function refinePrompt(choice) {
         user: `根据对话正文中对用户的描写，用一句简短的画面描述概括用户的外貌（种族、性别、年龄、服装、体型与外貌特征），只输出画面描述本身，不要解释、不要加引号，以“全身肖像，”开头。${onlyText}`,
         scenario: `根据最近对话的正文内容，用一句简短的画面描述概括最近发生的剧情、${charName}的外貌和周围环境，只输出画面描述本身，不要解释、不要加引号。${onlyText}`,
         last: `只根据下面这条消息的正文内容提炼画面关键词，概括其中的场景、人物动作和表情，只输出画面描述本身，不要解释、不要加引号。不要加入角色预设、人物卡设定或这条消息之外的任何信息，消息里没提到的不要写。消息：\n${getLastMessageText()}`,
-        // 原始最后一条消息：同样先转成提示词再出图，只是只按这条消息的文字转换，
-        // 不结合对话上下文、不加任何别的内容。
-        rawLast: `把下面这条消息的正文转换成一句画面提示词，只按这条消息的文字转换，不要结合对话上下文、不要加入角色预设或消息之外的信息，消息里没提到的不要写。只输出提示词本身，不要解释、不要加引号。消息：\n${getLastMessageText()}`,
         background: `根据对话正文内容，用一句简短的画面描述概括${charName}周围的环境（地点、时间、天气、光线），只输出画面描述本身，不要解释、不要加引号，以“背景，”开头，不要提及角色。${onlyText}`,
     };
     const quietPrompt = instructions[choice] || instructions.scenario;
@@ -266,9 +263,14 @@ async function onGenerateClick() {
             if (!choice) {
                 return; // 用户取消
             }
-            // 所有选项都先转成提示词再出图（原始最后一条消息也一样，
-            // 只是只按那条消息的文字转换，不结合其他内容）。
-            if (settings.summarize) {
+            if (choice === 'rawLast') {
+                // 原始最后一条消息：原文直接当提示词出图，不走模型提炼
+                // （用户 2026-11-28 15:28 明确要求保留这个行为）
+                prompt = getLastMessageText().slice(0, PROMPT_MAX_CHARS);
+                if (!prompt) {
+                    throw new Error('没有可用的最后一条消息。');
+                }
+            } else if (settings.summarize) {
                 try {
                     prompt = await refinePrompt(choice);
                 } catch (err) {
