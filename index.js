@@ -18,11 +18,19 @@ import { getBase64Async, saveBase64AsFile } from '../../../utils.js';
 import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE } from '../../../constants.js';
 import { getMessageTimeStamp } from '../../../RossAscends-mods.js';
 
-const MODULE_NAME = 'freeimg';
-// 模板路径：扩展装在 third-party 下，renderExtensionTemplateAsync 只拼
-// scripts/extensions/<名>/，必须带上 third-party/ 前缀，否则 404 导致
-// “Error rendering template”。（之前写 'freeimg' 掉进过这个坑）
-const TEMPLATE_NAME = 'third-party/freeimg';
+const MODULE_NAME = 'freeimg'; // 设置存 extension_settings 用的键，与文件夹名无关
+
+/**
+ * 从当前模块 URL 推导扩展在 extensions/ 下的相对目录
+ * （如 third-party/SillyTavern-FreeImg），不写死文件夹名：
+ * 远程导入时文件夹名取自仓库地址，与本地的 freeimg 不同，
+ * 写死就会 404 导致 Error rendering template（2026-11-28 踩过两次）。
+ */
+function getExtensionPath() {
+    const parts = new URL(import.meta.url).pathname.split('/').filter(Boolean);
+    const idx = parts.indexOf('extensions');
+    return parts.slice(idx + 1, -1).join('/');
+}
 const API_URL = 'https://ai.gitee.com/v1/images/generations';
 const MODEL = 'z-image-turbo';
 const PROMPT_MAX_CHARS = 800;
@@ -272,7 +280,7 @@ function bindSettings() {
 
 export async function init() {
     getSettings();
-    const settingsHtml = await renderExtensionTemplateAsync(TEMPLATE_NAME, 'settings');
+    const settingsHtml = await renderExtensionTemplateAsync(getExtensionPath(), 'settings');
     $('#extensions_settings').append(settingsHtml);
     bindSettings();
     addMenuButton();
