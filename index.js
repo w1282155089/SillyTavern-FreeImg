@@ -984,7 +984,7 @@ const freeimgImageProvider = {
     },
 };
 
-/** 接管工作台画室：把 FreeImg 后端注册到出图注册表。后端还没注册返回 false。 */
+/** 接管出图注册表：把 FreeImg 后端注册到出图注册表。后端还没注册返回 false。 */
 async function applyWorkbenchTakeover() {
     if (workbenchApplied || workbenchApplying) {
         return workbenchApplied;
