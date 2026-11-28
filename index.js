@@ -140,8 +140,8 @@ async function generateImage(prompt) {
             throw new Error('返回数据中既没有 b64_json 也没有 url。');
         } catch (err) {
             lastError = err;
-            // 502 偶发，退避重试；其它错误直接抛
-            if (String(err?.message || '').includes('502') && attempt < 2) {
+            // 502 / 503 都是上游偶发不可用，退避重试；其它错误直接抛
+            if (/50[23]/.test(String(err?.message || '')) && attempt < 2) {
                 await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
                 continue;
             }
@@ -206,7 +206,13 @@ async function onGenerateClick() {
         if (typed) {
             prompt = typed.slice(0, PROMPT_MAX_CHARS);
         } else if (settings.summarize) {
-            prompt = await summarizeToImagePrompt();
+            try {
+                prompt = await summarizeToImagePrompt();
+            } catch (err) {
+                // 提炼走的是酒馆当前聊天模型，不是 Gitee：报错要分清，否则
+                // 用户会误以为 Gitee 令牌有问题（2026-11-28 真实案例）。
+                throw new Error('提炼画面时聊天接口报错（不是 Gitee 令牌的问题）：' + (err?.message || err));
+            }
         } else {
             prompt = getRecentChatText(settings.historyCount).slice(0, PROMPT_MAX_CHARS);
             if (!prompt) {
@@ -234,9 +240,18 @@ function addMenuButton() {
     if (!container || document.getElementById('freeimg_menu_button')) {
         return;
     }
+    // 注意：图标本身的 .extensionsMenuExtensionButton 是 pointer-events: none，
+    // 点击事件必须挂在外层 list-group-item 上（gallery / caption 都是这个结构），
+    // 直接给图标绑 click 永远点不了（2026-11-28 踩过）。
     const button = document.createElement('div');
     button.id = 'freeimg_menu_button';
-    button.classList.add('fa-solid', 'fa-image', 'extensionsMenuExtensionButton');
+    button.classList.add('list-group-item', 'flex-container', 'flexGap5');
+    const icon = document.createElement('div');
+    icon.classList.add('fa-solid', 'fa-image', 'extensionsMenuExtensionButton');
+    const text = document.createElement('span');
+    text.textContent = 'FreeImg 生图';
+    button.appendChild(icon);
+    button.appendChild(text);
     button.title = 'FreeImg 生图：按输入框文字或当前对话出图';
     button.addEventListener('click', onGenerateClick);
     container.appendChild(button);
