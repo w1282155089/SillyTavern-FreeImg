@@ -9,6 +9,9 @@
 // 设置里有个「替换酒馆内置生图」勾选：勾上后，魔法棒里的内置生图按钮
 // 和 /sd（/imagine）命令、智能体用的 GenerateImage 工具都改走本扩展，
 // 取消勾选恢复原样。
+// 还有个「接管工作台画室」勾选（需 Luker 2.9.0+）：勾上后，工作台画室
+// 的手动出图也改走本扩展（走平台出图注册表）；AI 自动插画那条路不走
+// 注册表，仍用内置后端。
 // 转换分两遍（参考 GitHub 上 Quick Image Gen、Leaf prose-to-prompt 的做法）：
 // 第一遍把对话蒸馏成一个静止画面瞬间，第二遍按固定槽位格式化成提示词；
 // 转换调用走 generateRaw + 专用系统提示，不带角色扮演预设，免得模型继续演而不是转。
@@ -164,6 +167,7 @@ const defaultSettings = {
     summarize: true,
     historyCount: 6,
     replaceBuiltin: false,
+    takeoverWorkbench: false,
 };
 
 let isGenerating = false;
@@ -484,8 +488,9 @@ function applyStylePreset(prompt) {
 }
 
 /** 调 Gitee AI 生图，返回 base64（不含 data: 前缀）。502 退避重试 2 次。
- *  overrides 可单次覆盖尺寸/步数/负向词（/sd 的命名参数用）。 */
-async function generateImage(prompt, overrides = {}) {
+ *  overrides 可单次覆盖尺寸/步数/负向词（/sd 的命名参数、工作台画室用）。
+ *  signal 可选：传入后取消信号会中断请求。 */
+async function generateImage(prompt, overrides = {}, signal) {
     const settings = getSettings();
     const { width, height } = parseSize(overrides.size || settings.size);
     const body = {
@@ -508,6 +513,7 @@ async function generateImage(prompt, overrides = {}) {
                     'X-Failover-Enabled': 'true',
                 },
                 body: JSON.stringify(body),
+                signal,
             });
             if (!response.ok) {
                 const text = await response.text().catch(() => '');
@@ -575,20 +581,18 @@ async function sendImageMessage(prompt, imagePath) {
     setTimeout(() => context.scrollOnMediaLoad?.(), 100);
 }
 
-/** 出图并存文件，返回图片路径（不发消息）。overrides 可单次覆盖尺寸/步数/负向词。 */
-async function generateImageFile(prompt, overrides = {}) {
+/** 出图并存文件，返回图片路径（不发消息）。overrides 可单次覆盖尺寸/步数/负向词。
+ *  不要求打开对话（工作台画室也可能在没有对话时出图）；发消息那一步由调用方负责。 */
+async function generateImageFile(prompt, overrides = {}, signal) {
     const settings = getSettings();
     if (!settings.apiKey) {
         throw new Error('先在扩展设置里填 Gitee AI 令牌（FreeImg 生图设置）。');
     }
     const context = getContext();
-    if (!Array.isArray(context.chat)) {
-        throw new Error('没有打开的对话，先选个角色聊几句。');
-    }
     // 生成提示常驻不消失，直到出图完成或报错才清掉（默认几秒就没了）
     const toast = toastr.info('正在出图…', 'FreeImg 生图', { timeOut: 0, extendedTimeOut: 0 });
     try {
-        const base64 = await generateImage(prompt, overrides);
+        const base64 = await generateImage(prompt, overrides, signal);
         const characterName = context.groupId ? 'group' : (context.name2 || 'freeimg');
         return await saveBase64AsFile(base64, characterName, `freeimg_${Date.now()}`, 'png');
     } finally {
@@ -599,6 +603,10 @@ async function generateImageFile(prompt, overrides = {}) {
 /** 用给定的提示词出图并作为角色消息发进对话，返回图片路径。失败时抛错，由调用方提示。
  *  生图按钮、转提示词弹窗、接管后的 /sd 命令共用。 */
 async function generateAndSendImage(prompt, overrides = {}) {
+    const context = getContext();
+    if (!Array.isArray(context.chat)) {
+        throw new Error('没有打开的对话，先选个角色聊几句。');
+    }
     const imagePath = await generateImageFile(prompt, overrides);
     await sendImageMessage(prompt, imagePath);
     toastr.success('出图完成。', 'FreeImg 生图');
@@ -860,6 +868,210 @@ function applyReplaceBuiltinWhenReady() {
     }, 500);
 }
 
+// ---- 接管工作台画室（Luker 2.9.0+） ----
+// 工作台画室出图走平台出图注册表（imageGeneration）：内置生图扩展把自己的
+// 后端注册进去，画室调 imageGeneration.generate()。本扩展勾选后也注册一个
+// FreeImg 后端，画室就改走 Gitee。2.8.0 没有这个注册表，动态导入失败就当
+// 不支持，扩展其余功能照常用。
+// 注意：工作台里 AI 自动插画那条路不走注册表（直接调内置后端的内部函数），
+// 扩展换不掉；那条路要走 Gitee，只能手动把内置生图设置里的 Source 配成
+// OpenAI 并连 Gitee。
+
+let imageGenerationRegistry = null; // 出图注册表模块（2.9.0+ 才有）
+let registryUnavailable = false; // 当前版本没有出图注册表
+let builtinImageProvider = null; // 原内置后端（取消勾选时恢复）
+let workbenchApplied = false;
+let workbenchApplying = false;
+
+/** 取出图注册表（动态导入，2.8.0 上不存在时返回 null）。 */
+async function getImageGenerationRegistry() {
+    if (imageGenerationRegistry) {
+        return imageGenerationRegistry;
+    }
+    if (registryUnavailable) {
+        return null;
+    }
+    try {
+        imageGenerationRegistry = await import('../../../image-generation/registry.js');
+        return imageGenerationRegistry;
+    } catch (err) {
+        console.warn('[freeimg] 出图注册表不可用（需 Luker 2.9.0+）', err);
+        registryUnavailable = true;
+        return null;
+    }
+}
+
+/** 画室传来的比例（如 16:9）→ Gitee 支持的尺寸。 */
+const ASPECT_RATIO_SIZES = {
+    '1:1': '1024x1024',
+    '4:3': '2048x1536',
+    '3:4': '1536x2048',
+    '3:2': '2048x1360',
+    '2:3': '1360x2048',
+    '16:9': '2048x1152',
+    '9:16': '1152x2048',
+};
+
+/** FreeImg 后端的能力声明：只认文生图，不支持参考图、风格参考、LoRA。 */
+function getFreeimgCapabilities() {
+    return {
+        source: 'freeimg',
+        model: MODEL,
+        characterReferenceEnabled: false,
+        characterReferenceMode: 'text_only',
+        supportsCharacterTextReference: false,
+        supportsCharacterReference: false,
+        maxCharacterReferences: 0,
+        supportsStyleReference: false,
+        maxStyleReferences: 0,
+        supportsSourceImage: false,
+        supportsMultiCharacterPrompts: false,
+        supportsDynamicAspectRatio: true,
+        availableLoras: { names: [], includeWeight: false },
+        protocol: {},
+        warnings: [],
+    };
+}
+
+/** 注册到出图注册表的 FreeImg 后端：画室调 generate() 就走 Gitee 出图。 */
+const freeimgImageProvider = {
+    async generate(req = {}) {
+        const prompt = String(req.prompt || '').trim();
+        if (!prompt) {
+            throw new Error('FreeImg 生图需要一个提示词。');
+        }
+        if (Array.isArray(req.references) && req.references.length > 0) {
+            throw new Error('FreeImg 生图不支持参考图（z-image-turbo 是纯文生图）。');
+        }
+        if (req.signal?.aborted) {
+            const err = new Error('Image generation aborted.');
+            err.name = 'AbortError';
+            throw err;
+        }
+        const overrides = {};
+        const width = Number(req.width);
+        const height = Number(req.height);
+        if (width > 0 && height > 0) {
+            overrides.size = `${Math.round(width)}x${Math.round(height)}`;
+        } else if (req.aspectRatio && ASPECT_RATIO_SIZES[req.aspectRatio]) {
+            overrides.size = ASPECT_RATIO_SIZES[req.aspectRatio];
+        }
+        if (req.negativePrompt) {
+            const settings = getSettings();
+            overrides.negativePrompt = [settings.negativePrompt, String(req.negativePrompt)].filter(Boolean).join(',');
+        }
+        const imagePath = await generateImageFile(prompt, overrides, req.signal);
+        return {
+            imagePath,
+            format: 'png',
+            prompt,
+            negativePrompt: overrides.negativePrompt ?? getSettings().negativePrompt ?? '',
+        };
+    },
+    async getCapabilities() {
+        return getFreeimgCapabilities();
+    },
+    listPresets() {
+        return [];
+    },
+    getCurrentPreset() {
+        return null;
+    },
+    async switchPreset() {
+        return null;
+    },
+    async getAvailableLoras() {
+        return { names: [], includeWeight: false };
+    },
+};
+
+/** 接管工作台画室：把 FreeImg 后端注册到出图注册表。后端还没注册返回 false。 */
+async function applyWorkbenchTakeover() {
+    if (workbenchApplied || workbenchApplying) {
+        return workbenchApplied;
+    }
+    workbenchApplying = true;
+    try {
+        const registry = await getImageGenerationRegistry();
+        if (!registry) {
+            return false;
+        }
+        const current = registry.getImageGenerationProvider();
+        if (!current) {
+            // 内置后端还没注册（扩展还在加载），先等它出现
+            console.warn('[freeimg] 出图后端还没注册，稍后重试');
+            return false;
+        }
+        if (current === freeimgImageProvider) {
+            workbenchApplied = true;
+            return true;
+        }
+        if (!builtinImageProvider) {
+            builtinImageProvider = current;
+        }
+        registry.setImageGenerationProvider(freeimgImageProvider);
+        workbenchApplied = true;
+        return true;
+    } finally {
+        workbenchApplying = false;
+    }
+}
+
+/** 恢复工作台画室：把原内置后端注册回去。 */
+async function restoreWorkbench() {
+    if (!workbenchApplied) {
+        return;
+    }
+    const registry = await getImageGenerationRegistry();
+    if (registry && builtinImageProvider) {
+        registry.setImageGenerationProvider(builtinImageProvider);
+    }
+    builtinImageProvider = null;
+    workbenchApplied = false;
+}
+
+/** 勾选状态变化时立即应用或恢复接管。 */
+async function setTakeoverWorkbench(enabled) {
+    const settings = getSettings();
+    settings.takeoverWorkbench = !!enabled;
+    saveSettingsDebounced();
+    if (!enabled) {
+        await restoreWorkbench();
+        return;
+    }
+    if (await applyWorkbenchTakeover()) {
+        return;
+    }
+    if (registryUnavailable) {
+        toastr.warning('工作台接管需要 Luker 2.9.0 及以上版本，当前版本没有出图注册表。', 'FreeImg 生图');
+        return;
+    }
+    // 内置后端还没出现，再等两秒试一次
+    setTimeout(async () => {
+        if (getSettings().takeoverWorkbench) {
+            await applyWorkbenchTakeover();
+        }
+    }, 2000);
+}
+
+/** 页面加载时若勾选了接管，等内置后端出现就接管。 */
+function applyWorkbenchTakeoverWhenReady() {
+    if (!getSettings().takeoverWorkbench) {
+        return;
+    }
+    let tries = 0;
+    const timer = setInterval(async () => {
+        tries++;
+        if (!getSettings().takeoverWorkbench || tries >= 20) {
+            clearInterval(timer);
+            return;
+        }
+        if (await applyWorkbenchTakeover()) {
+            clearInterval(timer);
+        }
+    }, 500);
+}
+
 function addMenuButton() {
     const container = document.getElementById('extensionsMenu');
     if (!container) {
@@ -908,6 +1120,7 @@ function bindSettings() {
     $('#freeimg_summarize').prop('checked', !!settings.summarize);
     $('#freeimg_history').val(settings.historyCount);
     $('#freeimg_replace_builtin').prop('checked', !!settings.replaceBuiltin);
+    $('#freeimg_takeover_workbench').prop('checked', !!settings.takeoverWorkbench);
 
     $('#freeimg_api_key').on('input', function () {
         settings.apiKey = String($(this).val() || '').trim();
@@ -948,6 +1161,9 @@ function bindSettings() {
     $('#freeimg_replace_builtin').on('change', function () {
         setReplaceBuiltin(!!$(this).prop('checked'));
     });
+    $('#freeimg_takeover_workbench').on('change', function () {
+        setTakeoverWorkbench(!!$(this).prop('checked'));
+    });
 }
 
 export async function init() {
@@ -957,4 +1173,12 @@ export async function init() {
     bindSettings();
     addMenuButton();
     applyReplaceBuiltinWhenReady();
+    applyWorkbenchTakeoverWhenReady();
+    // 工作台接管需要 2.9.0+ 的出图注册表；没有就禁用该勾选
+    getImageGenerationRegistry().then((registry) => {
+        if (!registry) {
+            $('#freeimg_takeover_workbench').prop('disabled', true);
+            $('#freeimg_workbench_note').text('当前 Luker 版本没有出图注册表（需 2.9.0+），工作台接管不可用。');
+        }
+    });
 }

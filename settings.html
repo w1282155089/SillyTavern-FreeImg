@@ -57,6 +57,11 @@
                 <span>替换酒馆内置生图（勾选后，魔法棒里的内置生图按钮和 /sd 命令、智能体用的 GenerateImage 工具都改走这个扩展）</span>
             </label>
             <p class="notes">勾选后内置生图按钮会隐藏，/sd（/imagine、/img、/image）命令由本扩展接管：/sd 后面跟文字直接按文字出图，跟 you / face / me / scene / last / raw_last / background 按对应内容出图，不跟内容则走正常流程（弹内容选择）。取消勾选恢复原样；/sd 的 quiet、width、height、negative、steps 参数仍可用，其余后端参数（model、sampler 等）不适用。</p>
+            <label class="checkbox_label" for="freeimg_takeover_workbench">
+                <input id="freeimg_takeover_workbench" type="checkbox" />
+                <span>接管工作台画室（勾选后，工作台里的画室出图也走这个扩展，需 Luker 2.9.0+）</span>
+            </label>
+            <p class="notes" id="freeimg_workbench_note">勾选后工作台画室（手动出图）改走 Gitee z-image-turbo，尺寸、步数、负向提示词、风格预设都按本扩展的设置；不支持参考图和 LoRA。工作台里 AI 自动插画那条路不走出图注册表，仍用内置后端。</p>
             <div class="menu_button menu_button_icon" id="freeimg_generate_btn">生成一张图</div>
             <div class="menu_button menu_button_icon" id="freeimg_convert_btn">只转提示词（不出图）</div>
         </div>
