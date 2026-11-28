@@ -11,7 +11,7 @@
 // 取消勾选恢复原样。
 // 还有个「接管出图注册表」勾选（需 Luker 2.9.0+）：勾上后，平台出图注册表
 // 改走本扩展；工作台画室出图不走注册表（优先用内置插画服务），仍用内置
-// 后端，要走 Gitee 得在生图设置里把 Source 配成 OpenAI 并连 Gitee。
+// 后端。另有个「画室走 Gitee」勾选：勾上后画室出图改走 Gitee。
 // 转换分两遍（参考 GitHub 上 Quick Image Gen、Leaf prose-to-prompt 的做法）：
 // 第一遍把对话蒸馏成一个静止画面瞬间，第二遍按固定槽位格式化成提示词；
 // 转换调用走 generateRaw + 专用系统提示，不带角色扮演预设，免得模型继续演而不是转。
@@ -169,6 +169,7 @@ const defaultSettings = {
     historyCount: 6,
     replaceBuiltin: false,
     takeoverWorkbench: false,
+    studioGitee: false,
 };
 
 let isGenerating = false;
@@ -873,8 +874,8 @@ function applyReplaceBuiltinWhenReady() {
 // 平台出图注册表（imageGeneration）是 2.9.0 新增的出图后端注册表：内置生图
 // 扩展把自己的后端注册进去。本扩展勾选后也注册一个 FreeImg 后端。
 // 注意：工作台画室出图优先用内置插画服务（app.imageService），不走注册表，
-// 所以这个勾选改不了画室实际出图；画室要走 Gitee，得在生图设置里把
-// Source 配成 OpenAI 并连 Gitee（不用改酒馆代码，改设置就行）。
+// 所以这个勾选改不了画室实际出图；画室走 Gitee 用下面的「画室走 Gitee」
+// 勾选（改生图设置，不改酒馆代码）。
 // 2.8.0 没有这个注册表，动态导入失败就当不支持，扩展其余功能照常用。
 
 let imageGenerationRegistry = null; // 出图注册表模块（2.9.0+ 才有）
@@ -1072,6 +1073,223 @@ function applyWorkbenchTakeoverWhenReady() {
     }, 500);
 }
 
+// ---- 画室走 Gitee ----
+// 工作台画室出图走内置生图后端（按 Source 分发），不走出图注册表，所以
+// 上面的注册表接管改不了画室。这个勾选改的是内置生图设置本身：
+//   Source=OpenAI、连接=自动找的 Gitee 连接、模型=z-image-turbo。
+// OpenAI 源调连接的 /images/generations；模型名不是 dall-e/gpt-image 时，
+// quality/style/response_format 这些 OpenAI 专属字段都不会发，请求体只剩
+// prompt/model/size/n，正好是 Gitee 接受的形状。
+// 唯一卡住的地方是模型名：OpenAI 源的模型列表是写死的，没有 z-image-turbo，
+// 生成前内置扩展还会把不在下拉里的模型重置掉。所以这里在 #sd_model 下拉里
+// 补一个 z-image-turbo 选项，并用 MutationObserver 盯住它——内置扩展重载
+// 列表（打开生图设置、点刷新、换预设）时会清掉补的选项，盯住才能补回去。
+// 勾选前用户的生图设置先存下，取消勾选恢复。参考图和负向提示词在这条路
+// 不生效（Gitee 没有 /images/edits，OpenAI 源也不发 negative 字段）。
+// 全程只改设置和下拉 DOM，不改酒馆代码。
+
+const STUDIO_GITEE_MODEL = 'z-image-turbo';
+let previousSdConfig = null; // 勾选前用户的生图设置（取消勾选时恢复）
+let studioGiteeApplied = false;
+let sdModelObserver = null; // 盯住 #sd_model，列表被重载时把补的选项加回去
+
+/** 找 Gitee 连接：优先端点是 ai.gitee.com 的聊天补全连接，找不到再按名字 freeimg 找。 */
+function findGiteeConnectionProfile() {
+    const profiles = getContext()?.connectionProfiles?.list?.() || [];
+    const isCompatible = (profile) => {
+        const mode = String(profile?.mode || 'cc').trim();
+        const api = String(profile?.api || '').trim().toLowerCase();
+        return mode === 'cc' && (api === 'openai' || api === 'custom');
+    };
+    const endpointOf = (profile) => String(
+        profile?.['api-url'] || profile?.['base-url'] || profile?.['proxy-url'] || '',
+    ).trim();
+    const byUrl = profiles.find((profile) => isCompatible(profile) && /ai\.gitee\.com/i.test(endpointOf(profile)));
+    if (byUrl) {
+        return byUrl;
+    }
+    return profiles.find((profile) => isCompatible(profile) && String(profile?.name || '').trim().toLowerCase() === 'freeimg') || null;
+}
+
+/** 保证 #sd_model 下拉里有指定模型的选项并选中它（生成前内置扩展会按下拉检查 model）。 */
+function ensureSdModelOption(model) {
+    const select = document.querySelector('#sd_model');
+    const sd = extension_settings.sd;
+    if (!select || !sd || !model) {
+        return false;
+    }
+    if (!select.querySelector(`option[value="${model}"]`)) {
+        const option = document.createElement('option');
+        option.value = model;
+        option.text = model;
+        select.append(option);
+    }
+    select.value = model;
+    return true;
+}
+
+/** 盯住 #sd_model：内置扩展重载模型列表时会清空下拉，补的选项丢了就加回去。 */
+function startSdModelObserver() {
+    stopSdModelObserver();
+    const select = document.querySelector('#sd_model');
+    if (!select || typeof MutationObserver === 'undefined') {
+        return;
+    }
+    sdModelObserver = new MutationObserver(() => {
+        if (!getSettings().studioGitee) {
+            return;
+        }
+        const sd = extension_settings.sd;
+        if (!sd || !sd.model) {
+            return;
+        }
+        ensureSdModelOption(sd.model);
+    });
+    sdModelObserver.observe(select, { childList: true });
+}
+
+function stopSdModelObserver() {
+    if (sdModelObserver) {
+        sdModelObserver.disconnect();
+        sdModelObserver = null;
+    }
+}
+
+/**
+ * 把内置生图设置改成走 Gitee。返回 'ok' / 'no-sd'（内置生图未加载）/
+ * 'no-profile'（没找到 Gitee 连接）。不弹提示，由调用方决定。
+ */
+function applyStudioGitee() {
+    const sd = extension_settings.sd;
+    if (!sd || !document.querySelector('#sd_model')) {
+        return 'no-sd';
+    }
+    const profile = findGiteeConnectionProfile();
+    if (!profile) {
+        return 'no-profile';
+    }
+    if (!previousSdConfig) {
+        previousSdConfig = {
+            source: sd.source,
+            connection_profile: sd.connection_profile,
+            model: sd.model,
+        };
+    }
+    sd.source = 'openai';
+    sd.connection_profile = String(profile.name);
+    sd.model = STUDIO_GITEE_MODEL;
+    saveSettingsDebounced();
+    // 生图设置面板里的下拉只是显示值，生成读的是 extension_settings.sd；
+    // 只改显示值、不触发 change 事件（触发会让内置扩展清空 model 再重载列表）。
+    const sourceSelect = document.querySelector('#sd_source');
+    if (sourceSelect) {
+        sourceSelect.value = 'openai';
+    }
+    const profileSelect = document.querySelector('#sd_connection_profile');
+    if (profileSelect) {
+        profileSelect.value = String(profile.name);
+    }
+    ensureSdModelOption(STUDIO_GITEE_MODEL);
+    startSdModelObserver();
+    studioGiteeApplied = true;
+    return 'ok';
+}
+
+/** 恢复勾选前的生图设置。 */
+function restoreStudioGitee() {
+    stopSdModelObserver();
+    const sd = extension_settings.sd;
+    if (sd && previousSdConfig) {
+        sd.source = previousSdConfig.source;
+        sd.connection_profile = previousSdConfig.connection_profile;
+        sd.model = previousSdConfig.model;
+        saveSettingsDebounced();
+        const sourceSelect = document.querySelector('#sd_source');
+        if (sourceSelect && previousSdConfig.source) {
+            sourceSelect.value = previousSdConfig.source;
+        }
+        const profileSelect = document.querySelector('#sd_connection_profile');
+        if (profileSelect && previousSdConfig.connection_profile) {
+            profileSelect.value = previousSdConfig.connection_profile;
+        }
+        // 恢复后下拉还停留在 OpenAI 的模型列表：先给恢复的模型补一个选项，
+        // 否则下次生成前内置扩展会把 model 重置成列表第一项。
+        if (previousSdConfig.model) {
+            ensureSdModelOption(previousSdConfig.model);
+        }
+        if (previousSdConfig.model !== STUDIO_GITEE_MODEL) {
+            const giteeOption = document.querySelector(`#sd_model option[value="${STUDIO_GITEE_MODEL}"]`);
+            if (giteeOption) {
+                giteeOption.remove();
+            }
+        }
+    } else {
+        const giteeOption = document.querySelector(`#sd_model option[value="${STUDIO_GITEE_MODEL}"]`);
+        if (giteeOption) {
+            giteeOption.remove();
+        }
+    }
+    previousSdConfig = null;
+    studioGiteeApplied = false;
+}
+
+/** 勾选失败时把勾选打回去并告诉用户原因。 */
+function uncheckStudioGitee(message) {
+    getSettings().studioGitee = false;
+    saveSettingsDebounced();
+    $('#freeimg_studio_gitee').prop('checked', false);
+    toastr.warning(message, 'FreeImg 生图');
+}
+
+/** 勾选状态变化时立即应用或恢复。 */
+function setStudioGitee(enabled) {
+    const settings = getSettings();
+    settings.studioGitee = !!enabled;
+    saveSettingsDebounced();
+    if (!enabled) {
+        restoreStudioGitee();
+        return;
+    }
+    const status = applyStudioGitee();
+    if (status === 'ok') {
+        return;
+    }
+    if (status === 'no-profile') {
+        uncheckStudioGitee('没找到 Gitee 连接：先在连接管理里新建一个 Custom 连接（聊天补全类型），端点填 https://ai.gitee.com/v1，建好后再勾选。');
+        return;
+    }
+    // 内置生图还没加载，再等两秒试一次
+    setTimeout(() => {
+        if (!getSettings().studioGitee || studioGiteeApplied) {
+            return;
+        }
+        const retry = applyStudioGitee();
+        if (retry === 'no-profile') {
+            uncheckStudioGitee('没找到 Gitee 连接：先在连接管理里新建一个 Custom 连接（聊天补全类型），端点填 https://ai.gitee.com/v1，建好后再勾选。');
+        } else if (retry === 'no-sd') {
+            uncheckStudioGitee('内置生图扩展未加载，画室走 Gitee 暂不可用。');
+        }
+    }, 2000);
+}
+
+/** 页面加载时若勾选了画室走 Gitee，等内置生图出现就改设置。 */
+function applyStudioGiteeWhenReady() {
+    if (!getSettings().studioGitee) {
+        return;
+    }
+    let tries = 0;
+    const timer = setInterval(() => {
+        tries++;
+        if (!getSettings().studioGitee || tries >= 20) {
+            clearInterval(timer);
+            return;
+        }
+        if (applyStudioGitee() === 'ok') {
+            clearInterval(timer);
+        }
+    }, 500);
+}
+
 function addMenuButton() {
     const container = document.getElementById('extensionsMenu');
     if (!container) {
@@ -1121,6 +1339,7 @@ function bindSettings() {
     $('#freeimg_history').val(settings.historyCount);
     $('#freeimg_replace_builtin').prop('checked', !!settings.replaceBuiltin);
     $('#freeimg_takeover_workbench').prop('checked', !!settings.takeoverWorkbench);
+    $('#freeimg_studio_gitee').prop('checked', !!settings.studioGitee);
 
     $('#freeimg_api_key').on('input', function () {
         settings.apiKey = String($(this).val() || '').trim();
@@ -1162,6 +1381,9 @@ function bindSettings() {
     $('#freeimg_takeover_workbench').on('change', function () {
         setTakeoverWorkbench(!!$(this).prop('checked'));
     });
+    $('#freeimg_studio_gitee').on('change', function () {
+        setStudioGitee(!!$(this).prop('checked'));
+    });
 }
 
 export async function init() {
@@ -1172,6 +1394,7 @@ export async function init() {
     addMenuButton();
     applyReplaceBuiltinWhenReady();
     applyWorkbenchTakeoverWhenReady();
+    applyStudioGiteeWhenReady();
     // 工作台接管需要 2.9.0+ 的出图注册表；没有就禁用该勾选
     getImageGenerationRegistry().then((registry) => {
         if (!registry) {
