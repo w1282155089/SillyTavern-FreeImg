@@ -26,7 +26,7 @@ import {
 import { getBase64Async, saveBase64AsFile } from '../../../utils.js';
 import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE } from '../../../constants.js';
 import { getMessageTimeStamp } from '../../../RossAscends-mods.js';
-import { callGenericPopup, POPUP_TYPE } from '../../../popup.js';
+import { callGenericPopup, POPUP_TYPE, Popup } from '../../../popup.js';
 
 const MODULE_NAME = 'freeimg'; // 设置存 extension_settings 用的键，与文件夹名无关
 
@@ -346,34 +346,50 @@ async function copyToClipboard(text) {
     }
 }
 
-/** 弹出转好的提示词，带复制和生成图片两个按钮。 */
+/** 弹出转好的提示词：可直接在输入框里改，改完点复制或生成图片。 */
 async function showPromptPopup(prompt) {
-    const result = await callGenericPopup(
+    // INPUT 弹窗：提示词预填在可编辑的输入框里（rows>1 时是多行文本框，
+    // 回车换行不提交）。INPUT 弹窗的返回值永远是输入框当前值，分不出点
+    // 的是哪个按钮，所以用 Popup.util.lastResult.result 看按钮编号：
+    // 2=复制提示词，3=生成图片，1=关闭，null=取消。
+    const editedPrompt = await callGenericPopup(
+        '提示词已转好，可以直接改，改完点生成图片或复制提示词：',
+        POPUP_TYPE.INPUT,
         prompt,
-        POPUP_TYPE.TEXT,
-        '',
         {
             customButtons: ['复制提示词', '生成图片'],
             okButton: '关闭',
             cancelButton: false,
+            rows: 6,
+            wide: true,
         },
     );
-    if (result === 2) {
-        const ok = await copyToClipboard(prompt);
+    const clicked = Popup.util.lastResult?.result;
+    const text = String(editedPrompt || '').trim();
+    if (clicked === 2) {
+        if (!text) {
+            toastr.warning('提示词是空的，没什么可复制的。', 'FreeImg 生图');
+            return;
+        }
+        const ok = await copyToClipboard(text);
         if (ok) {
             toastr.success('提示词已复制。', 'FreeImg 生图');
         } else {
             toastr.warning('复制失败，长按选中提示词手动复制。', 'FreeImg 生图');
         }
-    } else if (result === 3) {
-        // 直接用这个提示词出图
+    } else if (clicked === 3) {
+        if (!text) {
+            toastr.warning('提示词是空的，先写点内容再出图。', 'FreeImg 生图');
+            return;
+        }
+        // 直接用改好的提示词出图
         if (isGenerating) {
             toastr.warning('正在出图，等这张完成再点。', 'FreeImg 生图');
             return;
         }
         isGenerating = true;
         try {
-            await generateAndSendImage(prompt);
+            await generateAndSendImage(text);
         } catch (err) {
             console.error('[freeimg] 生成失败', err);
             toastr.error(String(err?.message || err || '生图失败。'), 'FreeImg 生图');
