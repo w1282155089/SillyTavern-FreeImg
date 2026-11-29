@@ -6,12 +6,7 @@
 // 魔法棒菜单里还有一个「转提示词」按钮：只把内容转成提示词、不出图，
 // 转完弹出提示词，旁边有复制和生成图片两个按钮（输入框有文字转那段文字，
 // 没文字先选内容再转）。
-// 设置里有个「替换酒馆内置生图」勾选：勾上后，魔法棒里的内置生图按钮
-// 和 /sd（/imagine）命令、智能体用的 GenerateImage 工具都改走本扩展，
-// 取消勾选恢复原样。
-// 还有个「接管出图注册表」勾选（需 Luker 2.9.0+）：勾上后，平台出图注册表
-// 改走本扩展；工作台画室出图不走注册表（优先用内置插画服务），仍用内置
-// 后端。另有个「画室走 Gitee」勾选：勾上后画室出图改走 Gitee。
+// 还有个「画室走 Gitee」勾选：勾上后画室出图改走 Gitee。
 // 转换分两遍（参考 GitHub 上 Quick Image Gen、Leaf prose-to-prompt 的做法）：
 // 第一遍把对话蒸馏成一个静止画面瞬间，第二遍按固定槽位格式化成提示词；
 // 转换调用走 generateRaw + 专用系统提示，不带角色扮演预设，免得模型继续演而不是转。
@@ -30,13 +25,6 @@ import {
 } from '../../../extensions.js';
 import { getBase64Async, saveBase64AsFile } from '../../../utils.js';
 import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE } from '../../../constants.js';
-import {
-    ARGUMENT_TYPE,
-    SlashCommandNamedArgument,
-} from '../../../slash-commands/SlashCommandArgument.js';
-import { SlashCommand } from '../../../slash-commands/SlashCommand.js';
-import { SlashCommandParser } from '../../../slash-commands/SlashCommandParser.js';
-import { ToolManager } from '../../../tool-calling.js';
 import { getMessageTimeStamp } from '../../../RossAscends-mods.js';
 import { callGenericPopup, POPUP_TYPE } from '../../../popup.js';
 
@@ -167,8 +155,6 @@ const defaultSettings = {
     negativePrompt: '文字,字母,水印,签名,模糊',
     summarize: true,
     historyCount: 6,
-    replaceBuiltin: false,
-    takeoverWorkbench: false,
     studioGitee: false,
     previousSdConfig: null, // 勾选「画室走 Gitee」前用户的生图设置（取消勾选时恢复，存设置里才扛得住刷新）
 };
@@ -682,401 +668,9 @@ async function onGenerateClick() {
     }
 }
 
-// ---- 替换酒馆内置生图 ----
-// 内置生图的入口有四处：魔法棒按钮 #sd_wand_container、消息上的 .sd_message_gen、
-// 斜杠命令 imagine（别名 sd/img/image）、智能体工具 GenerateImage。
-// 勾选替换后：按钮用 body 上的 freeimg_replace_sd 类藏起来（CSS），命令与工具
-// 由本扩展接管；取消勾选时全部还给内置扩展。
-
-/** 内置 /sd 的模式词 → 本扩展的内容选项。 */
-const SD_MODE_MAP = {
-    you: 'character',
-    face: 'face',
-    me: 'user',
-    scene: 'scenario',
-    last: 'last',
-    raw_last: 'rawLast',
-    rawlast: 'rawLast',
-    background: 'background',
-};
-
-/** 把 /sd 的命名参数转成本扩展的单次覆盖（只认 quiet/width/height/negative/steps，其余忽略）。 */
-function buildSdOverrides(args) {
-    const settings = getSettings();
-    const overrides = {};
-    const width = Number(args?.width);
-    const height = Number(args?.height);
-    if (width > 0 || height > 0) {
-        const current = parseSize(settings.size);
-        overrides.size = `${width > 0 ? Math.round(width) : current.width}x${height > 0 ? Math.round(height) : current.height}`;
-    }
-    const steps = Number(args?.steps);
-    if (steps > 0) {
-        overrides.steps = Math.max(1, Math.min(50, steps));
-    }
-    if (args?.negative) {
-        overrides.negativePrompt = [settings.negativePrompt, String(args.negative)].filter(Boolean).join(',');
-    }
-    return overrides;
-}
-
-/** 接管后的 /sd 回调：模式词按对应内容出图；有文字按文字出图；没文字走正常流程。 */
-async function onBuiltinSdCommand(args, trigger) {
-    if (isGenerating) {
-        return '';
-    }
-    const text = String(trigger || '').trim();
-    if (!text) {
-        await onGenerateClick();
-        return '';
-    }
-    const quiet = String(args?.quiet ?? '').toLowerCase() === 'true';
-    const overrides = buildSdOverrides(args);
-    isGenerating = true;
-    try {
-        const mode = SD_MODE_MAP[text.toLowerCase()];
-        const prompt = mode ? await resolveChoicePrompt(mode) : text.slice(0, PROMPT_MAX_CHARS);
-        // 返回图片路径（与原命令一致；quiet 时不出消息，只返回路径）
-        const imagePath = quiet
-            ? await generateImageFile(prompt, overrides)
-            : await generateAndSendImage(prompt, overrides);
-        return encodeURI(imagePath);
-    } catch (err) {
-        console.error('[freeimg] 生成失败', err);
-        toastr.error(String(err?.message || err || '生图失败。'), 'FreeImg 生图');
-        return '';
-    } finally {
-        isGenerating = false;
-    }
-}
-
-let builtinSdCommand = null; // 原 imagine 命令对象（取消勾选时恢复）
-let builtinSdTool = null; // 原 GenerateImage 工具定义（取消勾选时恢复）
-let replaceApplied = false;
-
-/** 接管内置生图：藏按钮，接管 /sd 命令与 GenerateImage 工具。命令还没注册返回 false。 */
-function applyReplaceBuiltin() {
-    if (replaceApplied) {
-        return true;
-    }
-    // 按钮用 CSS 类藏（内置扩展晚加载也没关系，样式照样生效）
-    document.body.classList.add('freeimg_replace_sd');
-    const commands = SlashCommandParser?.commands;
-    if (!commands || !commands['imagine']) {
-        // 内置生图扩展还没加载完（或已被禁用），先只藏按钮，等命令出现再接管
-        console.warn('[freeimg] 内置 imagine 命令还没注册，稍后重试');
-        return false;
-    }
-    if (!builtinSdCommand) {
-        builtinSdCommand = commands['imagine'];
-    }
-    SlashCommandParser.addCommandObjectUnsafe(SlashCommand.fromProps({
-        name: 'imagine',
-        aliases: ['sd', 'img', 'image'],
-        returns: 'URL of the generated image, or an empty string if the generation failed',
-        helpString: 'Generate an image with FreeImg (Gitee AI z-image-turbo). Usage: /sd <prompt> or /sd <you|face|me|scene|last|raw_last|background>',
-        callback: onBuiltinSdCommand,
-        namedArgumentList: [
-            new SlashCommandNamedArgument('quiet', 'whether to post the generated image to chat', [ARGUMENT_TYPE.BOOLEAN], false, false, 'false'),
-            SlashCommandNamedArgument.fromProps({ name: 'width', description: 'image width', typeList: [ARGUMENT_TYPE.NUMBER], isRequired: false }),
-            SlashCommandNamedArgument.fromProps({ name: 'height', description: 'image height', typeList: [ARGUMENT_TYPE.NUMBER], isRequired: false }),
-            SlashCommandNamedArgument.fromProps({ name: 'negative', description: 'negative prompt', typeList: [ARGUMENT_TYPE.STRING], isRequired: false }),
-            SlashCommandNamedArgument.fromProps({ name: 'steps', description: 'inference steps', typeList: [ARGUMENT_TYPE.NUMBER], isRequired: false }),
-        ],
-    }));
-    // 智能体用的 GenerateImage 工具也一并接管
-    if (!builtinSdTool) {
-        builtinSdTool = ToolManager.tools.find((t) => t.name === 'GenerateImage') || null;
-    }
-    if (builtinSdTool) {
-        ToolManager.unregisterFunctionTool('GenerateImage');
-    }
-    ToolManager.registerFunctionTool({
-        name: 'GenerateImage',
-        displayName: 'Generate Image',
-        description: 'Generate an image from a given text prompt using FreeImg (Gitee AI z-image-turbo). Use when a user asks to generate an image, imagine a concept or an item, send a picture of a scene, a selfie, etc.',
-        parameters: Object.freeze({
-            $schema: 'http://json-schema.org/draft-04/schema#',
-            type: 'object',
-            properties: {
-                prompt: { type: 'string', description: 'The image prompt, or a scene/mode name (you, face, me, scene, last, raw_last, background).' },
-            },
-            required: ['prompt'],
-        }),
-        action: async (args) => {
-            if (!args?.prompt) throw new Error('Missing prompt');
-            return onBuiltinSdCommand({}, String(args.prompt));
-        },
-    });
-    replaceApplied = true;
-    return true;
-}
-
-/** 恢复内置生图：显示按钮，把 /sd 命令与工具还给内置扩展。 */
-function restoreBuiltin() {
-    // 按钮的隐藏类每次都清掉：勾选后立刻取消时，接管可能还没生效
-    // （replaceApplied 为 false），这时也要把类去掉。
-    document.body.classList.remove('freeimg_replace_sd');
-    if (!replaceApplied) {
-        return;
-    }
-    if (builtinSdCommand) {
-        SlashCommandParser.addCommandObjectUnsafe(builtinSdCommand);
-        builtinSdCommand = null;
-    }
-    ToolManager.unregisterFunctionTool('GenerateImage');
-    if (builtinSdTool) {
-        ToolManager.registerFunctionTool(builtinSdTool);
-        builtinSdTool = null;
-    }
-    replaceApplied = false;
-}
-
-/** 勾选状态变化时立即应用或恢复替换。 */
-function setReplaceBuiltin(enabled) {
-    const settings = getSettings();
-    settings.replaceBuiltin = !!enabled;
-    saveSettingsDebounced();
-    if (enabled) {
-        if (!applyReplaceBuiltin()) {
-            // 内置命令还没出现，再等两秒试一次
-            setTimeout(() => {
-                if (getSettings().replaceBuiltin) {
-                    applyReplaceBuiltin();
-                }
-            }, 2000);
-        }
-    } else {
-        restoreBuiltin();
-    }
-}
-
-/** 页面加载时若勾选了替换，等内置命令出现就接管（内置扩展可能比本扩展晚加载）。 */
-function applyReplaceBuiltinWhenReady() {
-    if (!getSettings().replaceBuiltin) {
-        return;
-    }
-    let tries = 0;
-    const timer = setInterval(() => {
-        tries++;
-        // 中途取消勾选就停下，别再接管
-        if (!getSettings().replaceBuiltin) {
-            document.body.classList.remove('freeimg_replace_sd');
-            clearInterval(timer);
-            return;
-        }
-        if (applyReplaceBuiltin() || tries >= 20) {
-            clearInterval(timer);
-        }
-    }, 500);
-}
-
-// ---- 接管出图注册表（Luker 2.9.0+） ----
-// 平台出图注册表（imageGeneration）是 2.9.0 新增的出图后端注册表：内置生图
-// 扩展把自己的后端注册进去。本扩展勾选后也注册一个 FreeImg 后端。
-// 注意：工作台画室出图优先用内置插画服务（app.imageService），不走注册表，
-// 所以这个勾选改不了画室实际出图；画室走 Gitee 用下面的「画室走 Gitee」
-// 勾选（改生图设置，不改酒馆代码）。
-// 2.8.0 没有这个注册表，动态导入失败就当不支持，扩展其余功能照常用。
-
-let imageGenerationRegistry = null; // 出图注册表模块（2.9.0+ 才有）
-let registryUnavailable = false; // 当前版本没有出图注册表
-let builtinImageProvider = null; // 原内置后端（取消勾选时恢复）
-let workbenchApplied = false;
-let workbenchApplying = false;
-
-/** 取出图注册表（动态导入，2.8.0 上不存在时返回 null）。 */
-async function getImageGenerationRegistry() {
-    if (imageGenerationRegistry) {
-        return imageGenerationRegistry;
-    }
-    if (registryUnavailable) {
-        return null;
-    }
-    try {
-        imageGenerationRegistry = await import('../../../image-generation/registry.js');
-        return imageGenerationRegistry;
-    } catch (err) {
-        console.warn('[freeimg] 出图注册表不可用（需 Luker 2.9.0+）', err);
-        registryUnavailable = true;
-        return null;
-    }
-}
-
-/** 画室传来的比例（如 16:9）→ Gitee 支持的尺寸。 */
-const ASPECT_RATIO_SIZES = {
-    '1:1': '1024x1024',
-    '4:3': '2048x1536',
-    '3:4': '1536x2048',
-    '3:2': '2048x1360',
-    '2:3': '1360x2048',
-    '16:9': '2048x1152',
-    '9:16': '1152x2048',
-};
-
-/** FreeImg 后端的能力声明：只认文生图，不支持参考图、风格参考、LoRA。 */
-function getFreeimgCapabilities() {
-    return {
-        source: 'freeimg',
-        model: MODEL,
-        characterReferenceEnabled: false,
-        characterReferenceMode: 'text_only',
-        supportsCharacterTextReference: false,
-        supportsCharacterReference: false,
-        maxCharacterReferences: 0,
-        supportsStyleReference: false,
-        maxStyleReferences: 0,
-        supportsSourceImage: false,
-        supportsMultiCharacterPrompts: false,
-        supportsDynamicAspectRatio: true,
-        availableLoras: { names: [], includeWeight: false },
-        protocol: {},
-        warnings: [],
-    };
-}
-
-/** 注册到出图注册表的 FreeImg 后端：画室调 generate() 就走 Gitee 出图。 */
-const freeimgImageProvider = {
-    async generate(req = {}) {
-        const prompt = String(req.prompt || '').trim();
-        if (!prompt) {
-            throw new Error('FreeImg 生图需要一个提示词。');
-        }
-        if (Array.isArray(req.references) && req.references.length > 0) {
-            throw new Error('FreeImg 生图不支持参考图（z-image-turbo 是纯文生图）。');
-        }
-        if (req.signal?.aborted) {
-            const err = new Error('Image generation aborted.');
-            err.name = 'AbortError';
-            throw err;
-        }
-        const overrides = {};
-        const width = Number(req.width);
-        const height = Number(req.height);
-        if (width > 0 && height > 0) {
-            overrides.size = `${Math.round(width)}x${Math.round(height)}`;
-        } else if (req.aspectRatio && ASPECT_RATIO_SIZES[req.aspectRatio]) {
-            overrides.size = ASPECT_RATIO_SIZES[req.aspectRatio];
-        }
-        if (req.negativePrompt) {
-            const settings = getSettings();
-            overrides.negativePrompt = [settings.negativePrompt, String(req.negativePrompt)].filter(Boolean).join(',');
-        }
-        const imagePath = await generateImageFile(prompt, overrides, req.signal);
-        return {
-            imagePath,
-            format: 'png',
-            prompt,
-            negativePrompt: overrides.negativePrompt ?? getSettings().negativePrompt ?? '',
-        };
-    },
-    async getCapabilities() {
-        return getFreeimgCapabilities();
-    },
-    listPresets() {
-        return [];
-    },
-    getCurrentPreset() {
-        return null;
-    },
-    async switchPreset() {
-        return null;
-    },
-    async getAvailableLoras() {
-        return { names: [], includeWeight: false };
-    },
-};
-
-/** 接管出图注册表：把 FreeImg 后端注册到出图注册表。后端还没注册返回 false。 */
-async function applyWorkbenchTakeover() {
-    if (workbenchApplied || workbenchApplying) {
-        return workbenchApplied;
-    }
-    workbenchApplying = true;
-    try {
-        const registry = await getImageGenerationRegistry();
-        if (!registry) {
-            return false;
-        }
-        const current = registry.getImageGenerationProvider();
-        if (!current) {
-            // 内置后端还没注册（扩展还在加载），先等它出现
-            console.warn('[freeimg] 出图后端还没注册，稍后重试');
-            return false;
-        }
-        if (current === freeimgImageProvider) {
-            workbenchApplied = true;
-            return true;
-        }
-        if (!builtinImageProvider) {
-            builtinImageProvider = current;
-        }
-        registry.setImageGenerationProvider(freeimgImageProvider);
-        workbenchApplied = true;
-        return true;
-    } finally {
-        workbenchApplying = false;
-    }
-}
-
-/** 恢复工作台画室：把原内置后端注册回去。 */
-async function restoreWorkbench() {
-    if (!workbenchApplied) {
-        return;
-    }
-    const registry = await getImageGenerationRegistry();
-    if (registry && builtinImageProvider) {
-        registry.setImageGenerationProvider(builtinImageProvider);
-    }
-    builtinImageProvider = null;
-    workbenchApplied = false;
-}
-
-/** 勾选状态变化时立即应用或恢复接管。 */
-async function setTakeoverWorkbench(enabled) {
-    const settings = getSettings();
-    settings.takeoverWorkbench = !!enabled;
-    saveSettingsDebounced();
-    if (!enabled) {
-        await restoreWorkbench();
-        return;
-    }
-    if (await applyWorkbenchTakeover()) {
-        return;
-    }
-    if (registryUnavailable) {
-        toastr.warning('工作台接管需要 Luker 2.9.0 及以上版本，当前版本没有出图注册表。', 'FreeImg 生图');
-        return;
-    }
-    // 内置后端还没出现，再等两秒试一次
-    setTimeout(async () => {
-        if (getSettings().takeoverWorkbench) {
-            await applyWorkbenchTakeover();
-        }
-    }, 2000);
-}
-
-/** 页面加载时若勾选了接管，等内置后端出现就接管。 */
-function applyWorkbenchTakeoverWhenReady() {
-    if (!getSettings().takeoverWorkbench) {
-        return;
-    }
-    let tries = 0;
-    const timer = setInterval(async () => {
-        tries++;
-        if (!getSettings().takeoverWorkbench || tries >= 20) {
-            clearInterval(timer);
-            return;
-        }
-        if (await applyWorkbenchTakeover()) {
-            clearInterval(timer);
-        }
-    }, 500);
-}
-
 // ---- 画室走 Gitee ----
-// 工作台画室出图走内置生图后端（按 Source 分发），不走出图注册表，所以
-// 上面的注册表接管改不了画室。这个勾选改的是内置生图设置本身：
+// 工作台画室出图走内置生图后端（按 Source 分发），不走出图注册表。
+// 这个勾选改的是内置生图设置本身：
 //   Source=OpenAI、连接=自动找的 Gitee 连接、模型=z-image-turbo。
 // OpenAI 源调连接的 /images/generations；模型名不是 dall-e/gpt-image 时，
 // quality/style/response_format 这些 OpenAI 专属字段都不会发，请求体只剩
@@ -1391,8 +985,6 @@ function bindSettings() {
     $('#freeimg_negative').val(settings.negativePrompt);
     $('#freeimg_summarize').prop('checked', !!settings.summarize);
     $('#freeimg_history').val(settings.historyCount);
-    $('#freeimg_replace_builtin').prop('checked', !!settings.replaceBuiltin);
-    $('#freeimg_takeover_workbench').prop('checked', !!settings.takeoverWorkbench);
     $('#freeimg_studio_gitee').prop('checked', !!settings.studioGitee);
 
     $('#freeimg_api_key').on('input', function () {
@@ -1429,12 +1021,6 @@ function bindSettings() {
         settings.historyCount = Math.max(1, Math.min(20, Number($(this).val()) || 6));
         saveSettingsDebounced();
     });
-    $('#freeimg_replace_builtin').on('change', function () {
-        setReplaceBuiltin(!!$(this).prop('checked'));
-    });
-    $('#freeimg_takeover_workbench').on('change', function () {
-        setTakeoverWorkbench(!!$(this).prop('checked'));
-    });
     $('#freeimg_studio_gitee').on('change', function () {
         setStudioGitee(!!$(this).prop('checked'));
     });
@@ -1446,14 +1032,5 @@ export async function init() {
     $('#extensions_settings').append(settingsHtml);
     bindSettings();
     addMenuButton();
-    applyReplaceBuiltinWhenReady();
-    applyWorkbenchTakeoverWhenReady();
     applyStudioGiteeWhenReady();
-    // 工作台接管需要 2.9.0+ 的出图注册表；没有就禁用该勾选
-    getImageGenerationRegistry().then((registry) => {
-        if (!registry) {
-            $('#freeimg_takeover_workbench').prop('disabled', true);
-            $('#freeimg_workbench_note').text('当前 Luker 版本没有出图注册表（需 2.9.0+），注册表接管不可用。');
-        }
-    });
 }
