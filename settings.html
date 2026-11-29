@@ -52,16 +52,6 @@
             </label>
             <label for="freeimg_history">提炼时参考的最近消息条数</label>
             <input id="freeimg_history" class="text_pole" type="number" min="1" max="20" step="1" />
-            <label class="checkbox_label" for="freeimg_replace_builtin">
-                <input id="freeimg_replace_builtin" type="checkbox" />
-                <span>替换酒馆内置生图（勾选后，魔法棒里的内置生图按钮和 /sd 命令、智能体用的 GenerateImage 工具都改走这个扩展）</span>
-            </label>
-            <p class="notes">勾选后内置生图按钮会隐藏，/sd（/imagine、/img、/image）命令由本扩展接管：/sd 后面跟文字直接按文字出图，跟 you / face / me / scene / last / raw_last / background 按对应内容出图，不跟内容则走正常流程（弹内容选择）。取消勾选恢复原样；/sd 的 quiet、width、height、negative、steps 参数仍可用，其余后端参数（model、sampler 等）不适用。</p>
-            <label class="checkbox_label" for="freeimg_takeover_workbench">
-                <input id="freeimg_takeover_workbench" type="checkbox" />
-                <span>接管出图注册表（勾选后，平台出图注册表改走这个扩展，需 Luker 2.9.0+）</span>
-            </label>
-            <p class="notes" id="freeimg_workbench_note">勾选后出图注册表改走 Gitee z-image-turbo，尺寸、步数、负向提示词、风格预设都按本扩展的设置；不支持参考图和 LoRA。工作台画室出图不走注册表，仍用内置后端；要让画室也走 Gitee，用下面的「画室走 Gitee」勾选。</p>
             <label class="checkbox_label" for="freeimg_studio_gitee">
                 <input id="freeimg_studio_gitee" type="checkbox" />
                 <span>画室走 Gitee（勾选后，工作台画室出图改走 Gitee z-image-turbo）</span>
